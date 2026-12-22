@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hires 吧 · 本地音乐库</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="orbs" aria-hidden="true"><i></i><i></i><i></i></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">🎧</span>
+    <div class="brand-text">
+      <strong>hires 吧</strong>
+      <small>本地音乐库</small>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button class="icon-btn" id="themeBtn" title="切换主题 (T)">🌙</button>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- 搜索与筛选 -->
+  <section class="hero glass">
+    <h1>发现你的 <em>Hi-Res</em> 音乐库</h1>
+    <p class="sub">搜索 6 个月内的贴吧帖子 · 按歌手与地区筛选 · 一键跳转原帖</p>
+    <div class="searchbox">
+      <svg viewBox="0 0 24 24" class="search-ico" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+      </svg>
+      <input id="q" type="search" placeholder="搜索歌手、专辑、关键词…（按 / 聚焦）"
+             autocomplete="off" spellcheck="false">
+      <button id="clearBtn" class="clear-btn" title="清空" hidden>✕</button>
+    </div>
+
+    <div class="filters">
+      <div class="filter-group" data-key="singer_type">
+        <span class="filter-label">歌手</span>
+        <div class="chips" id="chipsType"></div>
+      </div>
+      <div class="filter-group" data-key="region">
+        <span class="filter-label">地区</span>
+        <div class="chips" id="chipsRegion"></div>
+      </div>
+      <div class="filter-group" data-key="period">
+        <span class="filter-label">时间</span>
+        <div class="chips" id="chipsPeriod"></div>
+      </div>
+      <button class="fav-toggle" id="favToggle" title="只看收藏">
+        <span class="star-ico">★</span> 只看收藏
+      </button>
+      <button class="fav-toggle read-toggle" id="unreadToggle" title="只看没打开过的帖子">
+        <span class="read-ico">✓</span> 只看未读
+      </button>
+    </div>
+  </section>
+
+  <!-- 统计 -->
+  <section class="stats" id="stats" aria-label="统计">
+    <div class="stat-card glass"><div class="stat-num" id="stTotal">–</div><div class="stat-label">帖子总数</div></div>
+    <div class="stat-card glass"><div class="stat-num accent" id="stFav">–</div><div class="stat-label">已收藏</div></div>
+    <div class="stat-card glass"><div class="stat-num read" id="stRead">–</div><div class="stat-label">已阅读</div></div>
+    <div class="stat-card glass"><div class="stat-num" id="stImgs">–</div><div class="stat-label">含图帖子</div></div>
+    <div class="stat-card glass"><div class="stat-num warn" id="stUnknown">–</div><div class="stat-label">待智能分类</div></div>
+    <div class="stat-card glass wide">
+      <div class="stat-label" style="margin-bottom:10px">地区分布</div>
+      <div class="dist" id="stDist"></div>
+    </div>
+  </section>
+
+  <!-- 结果工具条 -->
+  <section class="toolbar">
+    <span id="resultInfo">加载中…</span>
+    <a id="exportBtn" class="ghost-btn" href="/export">↓ 导出 CSV</a>
+  </section>
+
+  <!-- 卡片网格 -->
+  <section id="grid" class="grid" aria-live="polite"></section>
+  <section id="skeletons" class="grid">
+    <div class="card skeleton"></div><div class="card skeleton"></div>
+    <div class="card skeleton"></div><div class="card skeleton"></div>
+    <div class="card skeleton"></div><div class="card skeleton"></div>
+  </section>
+  <div id="empty" class="empty glass" hidden>
+    <div class="empty-ico">🎵</div>
+    <h2>没有找到匹配的帖子</h2>
+    <p>换个关键词，或放宽筛选条件试试</p>
+  </div>
+
+  <nav class="pager" id="pager"></nav>
+
+  <footer class="foot">数据来自百度贴吧 hires 吧 · 仅供个人研究 ·
+    <a href="https://tieba.baidu.com/f?kw=hires" target="_blank" rel="noopener">前往贴吧</a>
+  </footer>
+</main>
+
+<!-- 详情侧滑抽屉 -->
+<div id="overlay" class="overlay" hidden></div>
+<aside id="drawer" class="drawer glass" hidden>
+  <button id="drawerClose" class="icon-btn drawer-close">✕</button>
+  <div id="drawerBody" class="drawer-body"></div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

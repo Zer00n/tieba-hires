@@ -1,0 +1,11 @@
+# 中文批处理必须是 CRLF + GBK，禁止被转换
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# 源码与文档统一 CRLF，保证 Windows 双击可用
+*.py   text eol=crlf
+*.md   text eol=crlf
+*.txt  text eol=crlf
+*.html text eol=crlf
+*.css  text eol=crlf
+*.js   text eol=crlf
+*.json text eol=crlf

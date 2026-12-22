@@ -1,0 +1,294 @@
+/* hires 吧本地音乐库 · 前端逻辑（零依赖，原生 JS） */
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+const grid = $("#grid"), skeletons = $("#skeletons"), empty = $("#empty");
+const pager = $("#pager"), resultInfo = $("#resultInfo"), exportBtn = $("#exportBtn");
+
+const state = { q: "", singer_type: "", region: "", period: "", fav: false, read: "", page: 1 };
+const TYPE_CHIPS  = ["", "男歌手", "女歌手", "组合", "未知"];
+const REGION_CHIPS = ["", "内地", "港澳台", "日韩", "欧美", "其他", "未知"];
+const PERIOD_CHIPS = [["", "全部"], ["7", "7天"], ["30", "30天"], ["90", "90天"], ["180", "180天"]];
+const BADGE_CLASS = { "男歌手": "t-m", "女歌手": "t-f", "组合": "t-g", "未知": "t-n" };
+
+/* ---------- 工具 ---------- */
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const hueOf = (tid) => (Number(tid) * 137) % 360;
+
+function params(extra = {}) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries({ ...state, ...extra }))
+    if (v !== "" && v !== false && v != null) p.set(k, v === true ? "1" : v);
+  return p;
+}
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+/* ---------- 主题 ---------- */
+const themeBtn = $("#themeBtn");
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  themeBtn.textContent = t === "dark" ? "🌙" : "☀️";
+  localStorage.setItem("hires-theme", t);
+}
+applyTheme(localStorage.getItem("hires-theme") || "dark");
+themeBtn.addEventListener("click", () =>
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+
+/* ---------- 筛选 chips ---------- */
+function buildChips(el, items, key, labels) {
+  el.innerHTML = items.map((v) => {
+    const label = labels ? labels.get(v) : v;
+    return `<button class="chip${state[key] === v ? " active" : ""}"
+      data-v="${esc(v)}">${esc(label)}</button>`;
+  }).join("");
+  el.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip");
+    if (!btn) return;
+    state[key] = btn.dataset.v;
+    state.page = 1;
+    el.querySelectorAll(".chip").forEach((c) =>
+      c.classList.toggle("active", c.dataset.v === btn.dataset.v));
+    load();
+  });
+}
+buildChips($("#chipsType"), TYPE_CHIPS, "singer_type");
+buildChips($("#chipsRegion"), REGION_CHIPS, "region");
+buildChips($("#chipsPeriod"), PERIOD_CHIPS.map((x) => x[0]), "period",
+  new Map(PERIOD_CHIPS));
+
+const favToggle = $("#favToggle");
+favToggle.addEventListener("click", () => {
+  state.fav = !state.fav;
+  state.page = 1;
+  favToggle.classList.toggle("active", state.fav);
+  load();
+});
+
+/* 只看未读（已读状态存数据库，刷新、换浏览器都保留） */
+const unreadToggle = $("#unreadToggle");
+unreadToggle.addEventListener("click", () => {
+  const on = state.read !== "0";
+  state.read = on ? "0" : "";
+  state.page = 1;
+  unreadToggle.classList.toggle("active", on);
+  load();
+});
+
+/* ---------- 搜索 ---------- */
+const qInput = $("#q"), clearBtn = $("#clearBtn");
+let timer;
+qInput.addEventListener("input", () => {
+  clearBtn.hidden = !qInput.value;
+  clearTimeout(timer);
+  timer = setTimeout(() => { state.q = qInput.value.trim(); state.page = 1; load(); }, 320);
+});
+clearBtn.addEventListener("click", () => {
+  qInput.value = ""; state.q = ""; state.page = 1;
+  clearBtn.hidden = true; qInput.focus(); load();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "/" && document.activeElement !== qInput) { e.preventDefault(); qInput.focus(); }
+  if (e.key === "Escape") closeDrawer();
+  if (e.key.toLowerCase() === "t" && !e.metaKey && !e.ctrlKey &&
+      document.activeElement.tagName !== "INPUT")
+    themeBtn.click();
+});
+
+/* ---------- 统计 ---------- */
+async function loadStats() {
+  try {
+    const s = await getJSON("/api/stats");
+    $("#stTotal").textContent = s.total;
+    $("#stFav").textContent = s.fav;
+    $("#stRead").textContent = s.read ?? 0;
+    $("#stImgs").textContent = s.with_images;
+    $("#stUnknown").textContent = s.unknown;
+    const regions = s.by_region || {};
+    const max = Math.max(1, ...Object.values(regions));
+    $("#stDist").innerHTML = Object.entries(regions).slice(0, 6).map(([name, n]) => `
+      <div class="dist-row">
+        <span class="dist-name">${esc(name)}</span>
+        <div class="dist-bar"><div class="dist-fill" style="width:${(n / max * 100).toFixed(1)}%"></div></div>
+        <span class="dist-val">${n}</span>
+      </div>`).join("");
+  } catch (e) { console.error("stats", e); }
+}
+
+/* ---------- 列表 ---------- */
+let loadSeq = 0;
+async function load() {
+  const seq = ++loadSeq;
+  skeletons.style.display = "grid";
+  grid.innerHTML = ""; empty.hidden = true; pager.innerHTML = "";
+  exportBtn.href = "/export?" + params().toString();
+  try {
+    const data = await getJSON("/api/posts?" + params().toString());
+    if (seq !== loadSeq) return;  // 过期响应丢弃
+    skeletons.style.display = "none";
+    render(data);
+  } catch (e) {
+    skeletons.style.display = "none";
+    resultInfo.textContent = "加载失败：" + e.message;
+  }
+}
+
+function render(data) {
+  resultInfo.textContent =
+    `共 ${data.total} 条结果 · 第 ${data.page} / ${Math.max(data.pages, 1)} 页`;
+  if (!data.rows.length) { empty.hidden = false; return; }
+
+  grid.innerHTML = data.rows.map((r, i) => `
+    <article class="card${r.is_read ? " read" : ""}" data-tid="${r.tid}" style="animation-delay:${Math.min(i * 35, 350)}ms">
+      <button class="fav-star${r.fav ? " on" : ""}" data-fav="${r.tid}"
+        title="收藏">★</button>
+      <div class="cover">
+        ${r.first_img
+          ? `<img loading="lazy" src="/img?src=${encodeURIComponent(r.first_img)}" alt="">`
+          : `<div class="ph" style="background:linear-gradient(135deg,
+             hsl(${hueOf(r.tid)} 60% 42%), hsl(${(hueOf(r.tid) + 60) % 360} 60% 30%))">
+             ${esc((r.title || "?").trim().charAt(0))}</div>`}
+        <div class="badges">
+          <span class="badge ${BADGE_CLASS[r.singer_type] || "t-n"}">${esc(r.singer_type)}</span>
+          <span class="badge">${esc(r.region)}</span>
+        </div>
+        ${r.is_read ? `<span class="read-flag">✓ 已读</span>` : ""}
+      </div>
+      <div class="card-body">
+        <div class="card-title"><a href="${esc(r.url)}" target="_blank"
+          rel="noopener">${esc(r.title)}</a></div>
+        <div class="card-snippet">${esc(r.snippet) || "（无正文摘要）"}</div>
+        <div class="card-meta">
+          <span class="author">${esc(r.author || "匿名")}</span>
+          <span>${esc(r.time_str)}</span>
+          ${r.img_count ? `<span class="imgs-count">🖼 ${r.img_count}</span>` : ""}
+        </div>
+      </div>
+    </article>`).join("");
+
+  renderPager(data);
+}
+
+function renderPager(data) {
+  const { page, pages } = data;
+  if (pages <= 1) return;
+  const btn = (label, p, cls = "", disabled = false) =>
+    `<button class="${cls}" data-p="${p}" ${disabled ? "disabled" : ""}>${label}</button>`;
+  let html = btn("‹", page - 1, "", page === 1);
+  const win = 2;
+  for (let p = 1; p <= pages; p++) {
+    if (p === 1 || p === pages || Math.abs(p - page) <= win)
+      html += btn(p, p, p === page ? "cur" : "");
+    else if (Math.abs(p - page) === win + 1) html += `<span class="dots">…</span>`;
+  }
+  html += btn("›", page + 1, "", page === pages);
+  pager.innerHTML = html;
+}
+pager.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-p]");
+  if (!b || b.disabled) return;
+  state.page = Number(b.dataset.p);
+  load();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+/* ---------- 收藏 ---------- */
+grid.addEventListener("click", async (e) => {
+  const star = e.target.closest(".fav-star");
+  if (!star) return;
+  e.stopPropagation();
+  const tid = star.dataset.fav;
+  try {
+    const r = await fetch(`/api/fav/${tid}`, { method: "POST" });
+    const d = await r.json();
+    star.classList.toggle("on", d.fav);
+    loadStats();
+  } catch (err) { console.error(err); }
+});
+
+/* ---------- 已读标记（存数据库，跨刷新/浏览器保留） ---------- */
+function paintRead(tid) {
+  const card = grid.querySelector(`.card[data-tid="${tid}"]`);
+  if (!card || card.classList.contains("read")) return;
+  card.classList.add("read");
+  const cover = card.querySelector(".cover");
+  if (cover && !cover.querySelector(".read-flag")) {
+    const flag = document.createElement("span");
+    flag.className = "read-flag";
+    flag.textContent = "✓ 已读";
+    cover.appendChild(flag);
+  }
+}
+async function markRead(tid) {
+  if (!tid) return;
+  try {
+    const d = await (await fetch(`/api/read/${tid}`, { method: "POST" })).json();
+    if (d.read) { paintRead(tid); loadStats(); }
+  } catch (e) { console.error("read", e); }
+}
+
+/* ---------- 详情抽屉 ---------- */
+const drawer = $("#drawer"), overlay = $("#overlay"), drawerBody = $("#drawerBody");
+function closeDrawer() {
+  drawer.classList.remove("show");
+  overlay.classList.remove("show");
+  setTimeout(() => { drawer.hidden = true; overlay.hidden = true; }, 380);
+}
+async function openDrawer(tid) {
+  markRead(tid);            // 打开详情即视为已读
+  overlay.hidden = false; drawer.hidden = false;
+  requestAnimationFrame(() => {
+    drawer.classList.add("show"); overlay.classList.add("show");
+  });
+  drawerBody.innerHTML = `<div class="content">加载中…</div>`;
+  try {
+    const r = await getJSON(`/api/post/${tid}`);
+    drawerBody.innerHTML = `
+      <h2><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a></h2>
+      <div class="meta">
+        <span class="badge ${BADGE_CLASS[r.singer_type] || "t-n"}">${esc(r.singer_type)}</span>
+        <span class="badge">${esc(r.region)}</span>
+        ${r.matched_name ? `<span class="badge">🎤 ${esc(r.matched_name)}</span>` : ""}
+      </div>
+      <div class="meta-line">${esc(r.author || "匿名")} · ${esc(r.time_str)} ·
+        ${r.img_count} 张图片</div>
+      <div class="content">${esc(r.content) || "（无正文）"}</div>
+      ${r.images.length ? `<div class="gallery">` + r.images.map((src) =>
+        `<img loading="lazy" src="/img?src=${encodeURIComponent(src)}" alt="">`).join("")
+        + `</div>` : ""}
+      <div class="actions">
+        <a class="primary" href="${esc(r.url)}" target="_blank" rel="noopener">
+          ↗ 在贴吧打开原帖</a>
+        <button class="secondary${r.fav ? " faved" : ""}" id="drawerFav">
+          ${r.fav ? "★ 已收藏" : "☆ 收藏"}</button>
+      </div>`;
+    $("#drawerFav").addEventListener("click", async (ev) => {
+      const d = await (await fetch(`/api/fav/${tid}`, { method: "POST" })).json();
+      ev.currentTarget.classList.toggle("faved", d.fav);
+      ev.currentTarget.textContent = d.fav ? "★ 已收藏" : "☆ 收藏";
+      loadStats();
+    });
+  } catch (e) {
+    drawerBody.innerHTML = `<div class="content">加载失败：${esc(e.message)}</div>`;
+  }
+}
+grid.addEventListener("click", (e) => {
+  const card = e.target.closest(".card");
+  if (e.target.closest(".fav-star")) return;
+  if (e.target.closest("a")) {          // 直接点标题跳原帖也算打开过
+    if (card) markRead(card.dataset.tid);
+    return;
+  }
+  if (card) openDrawer(card.dataset.tid);
+});
+$("#drawerClose").addEventListener("click", closeDrawer);
+overlay.addEventListener("click", closeDrawer);
+
+/* ---------- 启动 ---------- */
+loadStats();
+load();

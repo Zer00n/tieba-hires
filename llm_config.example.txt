@@ -1,0 +1,12 @@
+# 使用方法：把本文件复制一份，重命名为 llm_config.txt，填入你的真实配置
+# （井号开头的行是注释，会被忽略）
+# 支持任何 OpenAI 兼容的大模型服务，以下是蚂蚁数科 DTMaaS 示例：
+
+LLM_API_BASE=https://maas-api.antdigital.com/v1
+LLM_API_KEY=sk-这里替换成你的key
+LLM_MODEL=deepseek-v4.1-flash-1214
+
+# 换回 Mistral 官方则改为：
+# LLM_API_BASE=https://api.mistral.ai/v1
+# LLM_API_KEY=你的Mistral密钥
+# LLM_MODEL=mistral-small-latest
