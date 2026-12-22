@@ -13,6 +13,9 @@ API:
   GET  /api/stats                                             统计仪表盘
   POST /api/fav/<tid>                                         切换收藏
   POST /api/read/<tid>                                        标记已读（{"read": false} 撤销）
+  GET  /api/update                                            更新进度与上次更新时间
+  POST /api/update                                            开始更新（{"mode": "fast" 或 "full"}）
+  POST /api/update/stop                                       停止更新
   GET  /img?src=...                                           贴吧图片代理（绕防盗链）
   GET  /export?...                                            按当前筛选与排序导出 CSV
 """
@@ -22,7 +25,8 @@ import io
 import os
 import re
 import tempfile
-from urllib.parse import urljoin
+import time
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from flask import (Flask, abort, jsonify, request, Response,
@@ -30,6 +34,7 @@ from flask import (Flask, abort, jsonify, request, Response,
 
 from db import get_db
 from search import PER_PAGE, enrich, run_search, get_stats, parse_images
+from updater import MODES, Updater
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 IMG_CACHE = os.path.join(BASE_DIR, "images")
@@ -47,6 +52,15 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config["JSON_AS_ASCII"] = False
+updater = Updater()
+
+
+@app.before_request
+def reject_cross_site_post():
+    """别的网站也能让浏览器向 127.0.0.1 发 POST，这里只接受本页面发出的。"""
+    origin = request.headers.get("Origin")
+    if request.method == "POST" and origin and urlsplit(origin).netloc != request.host:
+        abort(403, "只接受本页面发出的操作")
 
 
 @app.route("/")
@@ -86,6 +100,35 @@ def api_post(tid):
 @app.route("/api/stats")
 def api_stats():
     return jsonify(get_stats())
+
+
+def update_status():
+    db = get_db()
+    row = db.execute("SELECT value FROM meta WHERE key='last_update'").fetchone()
+    db.close()
+    return {**updater.status(), "now": time.time(),
+            "last_update": int(row["value"]) if row else None}
+
+
+@app.route("/api/update")
+def api_update_status():
+    return jsonify(update_status())
+
+
+@app.route("/api/update", methods=["POST"])
+def api_update_start():
+    body = request.get_json(silent=True)
+    mode = body.get("mode") if isinstance(body, dict) else None
+    if mode not in MODES:
+        return jsonify({"error": "mode 应为 fast 或 full"}), 400
+    started = updater.start(mode)
+    return jsonify(update_status()), 202 if started else 409
+
+
+@app.route("/api/update/stop", methods=["POST"])
+def api_update_stop():
+    updater.stop()
+    return jsonify(update_status())
 
 
 @app.route("/api/fav/<int:tid>", methods=["POST"])

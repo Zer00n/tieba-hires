@@ -125,7 +125,7 @@ clearBtn.addEventListener("click", () => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "/" && document.activeElement !== qInput) { e.preventDefault(); qInput.focus(); }
-  if (e.key === "Escape") closeDrawer();
+  if (e.key === "Escape") { closeDrawer(); togglePanel(false); }
   if (e.key.toLowerCase() === "t" && !e.metaKey && !e.ctrlKey &&
       !["INPUT", "SELECT"].includes(document.activeElement.tagName))
     themeBtn.click();
@@ -135,6 +135,9 @@ document.addEventListener("keydown", (e) => {
 async function loadStats() {
   try {
     const s = await getJSON("/api/stats");
+    $("#emptyTitle").textContent = s.total ? "没有找到匹配的帖子" : "还没有数据";
+    $("#emptyHint").textContent = s.total
+      ? "换个关键词，或放宽筛选条件试试" : "点右上角的“更新”开始第一次抓取";
     $("#stTotal").textContent = s.total;
     $("#stFav").textContent = s.fav;
     $("#stRead").textContent = s.read ?? 0;
@@ -360,6 +363,130 @@ grid.addEventListener("click", (e) => {
 $("#drawerClose").addEventListener("click", closeDrawer);
 overlay.addEventListener("click", closeDrawer);
 
+/* ---------- 更新：在后台抓取，页面只显示进度 ---------- */
+const updateBtn = $("#updateBtn"), updatePanel = $("#updatePanel"), newPosts = $("#newPosts");
+let updateTimer, lastUpdate = {}, seenRun = null, seenNew = 0;
+
+function togglePanel(open) {
+  updatePanel.hidden = !open;
+  updateBtn.setAttribute("aria-expanded", String(open));
+}
+updateBtn.addEventListener("click", () => {
+  togglePanel(updatePanel.hidden);
+  if (!updatePanel.hidden) pollUpdate();
+});
+document.addEventListener("click", (e) => {
+  // 面板内容会重绘，被点的按钮可能已不在页面上，所以用事件路径判断
+  if (!e.composedPath().includes($("#updateWrap"))) togglePanel(false);
+});
+
+function whenText(ts) {
+  const d = new Date(ts * 1000), two = (n) => String(n).padStart(2, "0");
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  return d.toDateString() === new Date().toDateString()
+    ? `今天 ${time}` : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${time}`;
+}
+
+/* 运行中只更新文字和进度条，不重建按钮，免得正要点"停止"时按钮被换掉 */
+function paintRunning(s) {
+  if (!updatePanel.querySelector("[data-stop]"))
+    updatePanel.innerHTML = `<p class="status"></p><div class="progress"><i></i></div><p class="hint"></p>
+      <button class="choice" data-stop>停止<small>已抓到的内容会保留，下次接着抓</small></button>`;
+  const detail = s.phase === "detail";
+  let text = s.page ? `正在抓取帖子列表：第 ${s.page} 页，新增 ${s.new} 帖` : "正在连接贴吧…";
+  let hint = "";
+  if (detail) {
+    text = `正在逐帖抓取：${s.done} / ${s.total}${s.fail ? `，失败 ${s.fail}` : ""}`;
+    hint = `列表已抓完，新增 ${s.new} 帖，现在就能搜索。`;
+    if (s.done >= 3) {
+      const left = (s.now - s.phase_started_at) / s.done * (s.total - s.done);
+      hint += left < 60 ? "剩余不到 1 分钟。" : `约剩 ${Math.round(left / 60)} 分钟。`;
+    }
+  }
+  updatePanel.querySelector(".status").textContent = text;
+  updatePanel.querySelector(".hint").textContent = hint + "可以继续浏览，关闭页面不影响抓取。";
+  const bar = updatePanel.querySelector(".progress");
+  bar.classList.toggle("unknown", !detail);
+  bar.firstElementChild.style.width = detail && s.total ? `${(s.done / s.total * 100).toFixed(1)}%` : "";
+}
+
+function idleHtml(s) {
+  let result = "";
+  if (s.state === "done")
+    result = `<p class="status">更新完成，${s.new ? `新增 ${s.new} 帖` : "没有新帖"}${
+      s.fail ? `，${s.fail} 帖抓取失败，下次会重试` : ""}</p>`;
+  if (s.state === "done" && s.limited)
+    result += `<p class="bad">已达到单次新增上限，再更新一次可继续</p>`;
+  if (s.state === "stopped") result = `<p class="status">已停止，新增 ${s.new || 0} 帖</p>`;
+  if (s.state === "error")
+    result = `<p class="bad">${esc(s.error || "更新失败")}</p>${
+      s.new ? `<p class="status">已新增 ${s.new} 帖</p>` : ""}`;
+  return `${result}<p>${s.last_update ? `上次更新列表：${whenText(s.last_update)}` : "还没有更新过"}</p>
+    <button class="choice" data-mode="fast">快速更新<small>只抓帖子列表，通常几分钟内完成</small></button>
+    <button class="choice" data-mode="full">完整更新<small>再逐帖抓取正文和楼主回复，每帖约 3 秒</small></button>`;
+}
+
+function applyUpdate(s) {
+  const before = lastUpdate;
+  lastUpdate = s;
+  const running = s.state === "running";
+  updateBtn.classList.toggle("running", running);
+  updateBtn.textContent = !running ? "更新"
+    : s.phase === "detail" && s.total ? `更新中 ${Math.floor(s.done / s.total * 100)}%` : "更新中…";
+  if (running) paintRunning(s);
+  else updatePanel.innerHTML = idleHtml(s);
+
+  // 列表抓完后提示新帖，由用户决定何时刷新，不打断正在看的内容
+  if (seenRun === null) seenNew = s.new || 0;       // 刚打开页面，列表里已包含这些帖子
+  else if (seenRun !== s.started_at) seenNew = 0;   // 新的一次更新
+  seenRun = s.started_at || 0;
+  const listed = !running || s.phase === "detail";
+  const fresh = listed ? (s.new || 0) - seenNew : 0;
+  newPosts.hidden = fresh <= 0;
+  newPosts.textContent = `新增 ${fresh} 帖，点击刷新`;
+  if (fresh > 0 && !grid.children.length) showNewPosts();  // 列表是空的就直接显示
+
+  const wasRunning = before.state === "running";
+  if (wasRunning && (!running || before.phase !== s.phase)) loadStats();
+  clearTimeout(updateTimer);
+  if (running) updateTimer = setTimeout(pollUpdate, 1500);
+}
+
+async function pollUpdate() {
+  try {
+    applyUpdate(await getJSON("/api/update"));
+  } catch (e) {
+    clearTimeout(updateTimer);
+    updatePanel.innerHTML =
+      `<p class="bad">连不上本地服务，请确认 app.py 的窗口还开着</p>`;
+    if (lastUpdate.state === "running") updateTimer = setTimeout(pollUpdate, 5000);
+  }
+}
+
+updatePanel.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    const stop = "stop" in btn.dataset;
+    const r = await fetch(stop ? "/api/update/stop" : "/api/update", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: stop ? "{}" : JSON.stringify({ mode: btn.dataset.mode }),
+    });
+    applyUpdate(await r.json());
+    if (stop) setTimeout(pollUpdate, 300);
+  } catch (err) { pollUpdate(); }
+});
+function showNewPosts() {
+  seenNew = lastUpdate.new || 0;
+  newPosts.hidden = true;
+  state.page = 1;
+  load();
+  loadStats();
+}
+newPosts.addEventListener("click", showNewPosts);
+
 /* ---------- 启动 ---------- */
 loadStats();
 load();
+pollUpdate();

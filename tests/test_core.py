@@ -22,6 +22,7 @@ from aiotieba.exception import TiebaServerError  # noqa: E402
 
 import app  # noqa: E402
 import crawler  # noqa: E402
+import updater  # noqa: E402
 import db  # noqa: E402
 import mistral_classify as llm  # noqa: E402
 from classifier import canonical_name, classify, load_dict  # noqa: E402
@@ -49,6 +50,9 @@ class Base(unittest.TestCase):
         patcher = mock.patch.object(db, "DB_PATH", os.path.join(self.tmp.name, "t.db"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        lock = mock.patch.object(crawler, "LOCK_PATH", os.path.join(self.tmp.name, "lock.db"))
+        lock.start()
+        self.addCleanup(lock.stop)
 
     def add(self, tid, title, **kw):
         row = {"tid": tid, "title": title, "url": "u", "post_time": int(time.time()), **kw}
@@ -124,9 +128,10 @@ class CrawlerTest(Base):
         self.add(1, "a")
         err = aiohttp.ClientError("断网")
         for _ in range(4):
-            out = self.crawl(lambda pn: failed(Threads, err), lambda tid: failed(Posts, err))
-        self.assertIn("帖子列表没有抓完", out)
+            out = self.crawl(posts=lambda tid: failed(Posts, err))
         self.assertIn("成功 0，失败 1", out)
+        out = self.crawl(lambda pn: failed(Threads, err), lambda tid: self.fail("不应再逐帖抓取"))
+        self.assertIn("第 1 页获取失败", out)
         self.assertEqual((self.row(1)["has_detail"], self.row(1)["detail_fails"]), (0, 0))
         self.crawl(posts=lambda tid: ok_posts())
         self.assertEqual((self.row(1)["has_detail"], self.row(1)["content"]), (1, "正文"))
@@ -453,6 +458,91 @@ class WebTest(Base):
         text = self.client.get("/export").get_data(as_text=True)
         self.assertIn("\"'=HYPERLINK", text)
         self.assertIn("'+1", text)
+
+
+class UpdateTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.updater = updater.Updater()
+        patcher = mock.patch.object(app, "updater", self.updater)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = app.app.test_client()
+
+    def fake_site(self, count, threads=None):
+        now = int(time.time())
+        page = threads or (lambda pn: Threads(
+            [Thread(title="a", tid=i, pid=i, create_time=now - i, contents=fill(Contents_t(), "x"))
+             for i in range(1, count + 1)], Page_t(has_more=False)))
+        client = type("C", (FakeClient,), {"threads": staticmethod(page),
+                                           "posts": staticmethod(lambda tid: ok_posts())})
+        parser = crawler.build_parser()
+        parser.set_defaults(sleep_min=0.02, sleep_max=0.02)
+        for patcher in (mock.patch.object(aiotieba, "Client", client),
+                        mock.patch.object(crawler, "build_parser", return_value=parser),
+                        mock.patch("builtins.print")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def wait(self, until=lambda s: s["state"] != "running"):
+        for _ in range(500):
+            status = self.client.get("/api/update").get_json()
+            if until(status):
+                return status
+            time.sleep(0.01)
+        self.fail(f"等待超时: {status}")
+
+    def start(self, mode, **kw):
+        return self.client.post("/api/update", json={"mode": mode}, **kw)
+
+    def test_full_update(self):
+        self.fake_site(5)
+        self.assertIsNone(self.client.get("/api/update").get_json()["last_update"])
+        self.assertEqual(self.start("full").status_code, 202)
+        self.assertEqual(self.start("fast").status_code, 409)  # 不能重复开始
+        self.wait(lambda s: s.get("phase") == "detail" and s["total"] == 5)
+        status = self.wait()
+        self.assertEqual((status["state"], status["new"], status["ok"], status["done"]),
+                         ("done", 5, 5, 5))
+        self.assertAlmostEqual(status["last_update"], time.time(), delta=5)
+        self.assertEqual(self.start("fast").status_code, 202)  # 结束后可以再次开始
+        self.assertEqual(self.wait()["new"], 0)
+
+    def test_stop_keeps_progress(self):
+        self.fake_site(200)
+        self.start("full")
+        self.wait(lambda s: s.get("done", 0) >= 2)
+        self.client.post("/api/update/stop")
+        self.assertEqual(self.wait()["state"], "stopped")
+        con = db.get_db()
+        total, detail = con.execute("SELECT COUNT(*), SUM(has_detail) FROM posts").fetchone()
+        con.close()
+        self.assertEqual(total, 200)
+        self.assertTrue(2 <= detail < 200)
+        with crawler.crawl_lock():  # 停止后锁已释放
+            pass
+
+    def test_errors_are_reported(self):
+        self.fake_site(0, lambda pn: failed(Threads, aiohttp.ClientError("断网")))
+        self.start("full")
+        status = self.wait()
+        self.assertEqual(status["state"], "error")
+        self.assertIn("断网", status["error"])
+        self.assertIsNone(status["last_update"])
+        with crawler.crawl_lock():  # 模拟命令行窗口正在抓取
+            self.start("fast")
+            self.assertIn("另一个抓取正在运行", self.wait()["error"])
+
+    def test_rejects_cross_site_and_bad_mode(self):
+        with mock.patch.object(self.updater, "start") as start:
+            resp = self.start("full", headers={"Origin": "https://evil.example"})
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(self.start("rm -rf").status_code, 400)
+            self.assertEqual(self.client.post("/api/update", json=[1]).status_code, 400)
+            start.assert_not_called()
+        self.add(1, "a")
+        same = {"Origin": "http://localhost"}
+        self.assertEqual(self.client.post("/api/fav/1", headers=same).status_code, 200)
 
 
 class LlmTest(Base):

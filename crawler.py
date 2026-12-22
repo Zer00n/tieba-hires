@@ -17,9 +17,11 @@ hires 吧帖子采集脚本（按发布时间/最新排序，抓取最近 N 个�
 """
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import random
+import sqlite3
 import sys
 import time
 from datetime import datetime, timedelta
@@ -35,6 +37,29 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 MAX_DETAIL_FAILS = 3        # 同一帖子非网络原因失败几次后不再重试（多半已被删除）
 MAX_CONSECUTIVE_FAILS = 10  # 连续失败几次就停止本次抓取（多半是断网或触发风控）
+
+LOCK_PATH = os.path.join(BASE_DIR, "crawl-lock.db")
+
+
+class CrawlBusy(RuntimeError):
+    """已有另一个抓取在运行（网页或命令行窗口）。"""
+
+
+@contextlib.contextmanager
+def crawl_lock():
+    """保证同一时间只有一个抓取，避免请求频率翻倍触发风控。
+
+    借用 SQLite 的独占事务做跨进程锁：进程无论怎样退出，系统都会自动释放。
+    """
+    lock = sqlite3.connect(LOCK_PATH, timeout=0, isolation_level=None)
+    try:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError:
+            raise CrawlBusy("另一个抓取正在运行，请等它结束后再试") from None
+        yield
+    finally:
+        lock.close()
 
 
 def reclassify():
@@ -164,9 +189,19 @@ def print_comparison(db, site, pinned):
         print(f"  注意：贴吧返回的列表本身有 {r['unsorted']} 处不是按发布时间排列的")
 
 
-async def crawl(args):
+async def crawl(args, report=None):
+    """执行一次抓取，返回结果摘要。report(**进度) 会在每一步被调用，供网页显示。"""
+    with crawl_lock():
+        db = get_db()
+        try:
+            return await _crawl(args, db, report or (lambda **progress: None))
+        finally:
+            db.close()
+
+
+async def _crawl(args, db, report):
     cutoff = int((datetime.now() - timedelta(days=30 * args.months)).timestamp())
-    db = get_db()
+    result = {"new": 0, "ok": 0, "fail": 0, "error": "", "limited": False}
     known = {r[0] for r in db.execute("SELECT tid FROM posts")}
     print(f"目标: {args.kw} 吧 | 范围: 最近 {args.months} 个月"
           f"（{fmt_time(cutoff)} 之后发布）| 数据库: {DB_PATH}")
@@ -199,6 +234,7 @@ async def crawl(args):
             except Exception as e:  # noqa: BLE001
                 print(f"第 {pn} 页获取失败: {e}")
                 list_failed = True
+                result["error"] = f"贴吧列表第 {pn} 页获取失败：{e}"
                 break
             objs = list(threads)
             if not objs:
@@ -261,10 +297,12 @@ async def crawl(args):
                 new_tids.append(t.tid)
                 page_new += 1
                 if len(new_tids) >= args.limit:
-                    stop = True
+                    stop = result["limited"] = True
                     break
 
             db.commit()
+            result["new"] = len(new_tids)
+            report(phase="list", page=pn, new=len(new_tids))
             oldest = min(((getattr(t, "create_time", 0) or 0) for t in objs
                           if not getattr(t, "is_top", False)), default=None)
             print(f"列表第 {pn} 页: 本页新增 {page_new} 条"
@@ -285,8 +323,14 @@ async def crawl(args):
         if args.check:
             if list_failed:
                 print("注意：帖子列表没有取完，以上只核对了已取到的部分。")
-            db.close()
-            return
+            return result
+        if not list_failed:
+            db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_update', ?)",
+                       (str(int(time.time())),))
+            db.commit()
+        elif pn == 1:
+            print("\n第一页就没有取到，本次不再逐帖抓取，请稍后重试。")
+            return result
 
         # ---------- 第二步：抓取正文与图片 ----------
         todo = db.execute(
@@ -303,6 +347,7 @@ async def crawl(args):
                   f"共 {len(todo)} 条，预计约 {max(1, round(minutes))} 分钟，可随时中断")
         ok = fail = streak = 0
         compared = same_text = same_images = 0
+        report(phase="detail", done=0, total=len(todo), new=len(new_tids))
         for i, row in enumerate(todo, 1):
             tid = row["tid"]
             try:
@@ -338,10 +383,13 @@ async def crawl(args):
                     db.execute("UPDATE posts SET detail_fails = COALESCE(detail_fails, 0) + 1"
                                " WHERE tid=?", (tid,))
             db.commit()  # 每条提交：不长时间占写锁，中断也不丢数据
+            result.update(ok=ok, fail=fail)
+            report(phase="detail", done=i, total=len(todo), new=len(new_tids), fail=fail)
             if i % 20 == 0 or i == len(todo):
                 print(f"  进度 {i}/{len(todo)}（成功 {ok}，失败 {fail}）")
             if streak >= MAX_CONSECUTIVE_FAILS:
                 print(f"  连续失败 {streak} 次，可能断网或触发风控，停止本次抓取，稍后重跑即可续抓")
+                result["error"] = f"连续失败 {streak} 次，可能断网或触发风控，已停止。稍后再更新会接着抓"
                 break
             await asyncio.sleep(random.uniform(args.sleep_min, args.sleep_max))
 
@@ -362,10 +410,10 @@ async def crawl(args):
     for s in stats:
         print(f"  {s['singer_type']} / {s['region']}: {s['n']} 条")
     print("下一步: python app.py  然后浏览器打开 http://127.0.0.1:5000")
-    db.close()
+    return result
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="百度贴吧 hires 吧采集工具")
     parser.add_argument("--kw", default="hires", help="吧名（默认 hires）")
     parser.add_argument("--months", type=int, default=6, help="抓取最近 N 个月（默认 6）")
@@ -384,13 +432,18 @@ def main():
                         help="重抓正文为空、或因多次报错被跳过的帖子")
     parser.add_argument("--reclassify", action="store_true",
                         help="不抓取，只对已入库标题重新分类")
-    args = parser.parse_args()
+    return parser
 
+
+def main():
+    args = build_parser().parse_args()
     if args.reclassify:
         reclassify()
         return
     try:
         asyncio.run(crawl(args))
+    except CrawlBusy as e:
+        sys.exit(str(e))
     except KeyboardInterrupt:
         print("\n已手动中断，已抓取的数据已保存，下次运行会增量续抓")
         sys.exit(0)

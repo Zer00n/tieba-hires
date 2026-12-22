@@ -34,10 +34,15 @@ CREATE TABLE IF NOT EXISTS posts (
 );
 CREATE INDEX IF NOT EXISTS idx_posts_time ON posts(post_time DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_type  ON posts(singer_type, region);
+
+CREATE TABLE IF NOT EXISTS meta (          -- 零散的状态，如上次抓取时间
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 # 结构版本号，存在 PRAGMA user_version 里。V1.0 的库为 0。
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # 老库补列：已存在则跳过
 NEW_COLUMNS = [

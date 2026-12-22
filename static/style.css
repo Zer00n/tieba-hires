@@ -99,6 +99,35 @@ body {
 }
 .icon-btn:hover { transform: translateY(-2px); background: var(--surface-hover); }
 
+/* ============ 更新按钮与进度面板 ============ */
+.top-actions { display: flex; align-items: center; gap: 10px; }
+.update-wrap { position: relative; }
+.update-btn { height: 40px; cursor: pointer; font-family: inherit; font-variant-numeric: tabular-nums; }
+.update-btn.running { border-color: var(--accent-1); color: var(--accent-2); }
+.update-panel {
+  position: absolute; right: 0; top: calc(100% + 10px); z-index: 50;
+  width: min(340px, calc(100vw - 28px)); padding: 16px;
+  background: var(--bg-soft); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); box-shadow: var(--shadow); font-size: 13.5px;
+}
+.update-panel p { color: var(--sub); }
+.update-panel p + p { margin-top: 6px; }
+.update-panel .status { color: var(--text); }
+.update-panel .bad { color: var(--star); overflow-wrap: anywhere; }
+.update-panel .choice {
+  display: block; width: 100%; margin-top: 10px; padding: 10px 14px; text-align: left;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+  color: var(--text); font: inherit; cursor: pointer; transition: border-color .2s;
+}
+.update-panel .choice:hover { border-color: var(--accent-1); }
+.update-panel .choice small { display: block; color: var(--sub); font-size: 12px; }
+.progress { height: 8px; margin: 12px 0; border-radius: 99px; background: var(--surface-hover); overflow: hidden; }
+.progress i { display: block; height: 100%; border-radius: 99px; background: var(--accent-grad);
+  transition: width .4s var(--ease); }
+.progress.unknown i { width: 35%; animation: slide 1.4s infinite var(--ease); }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+.chip.notice { border-color: var(--accent-2); color: var(--accent-2); }
+
 /* ============ 搜索区 ============ */
 .hero { padding: clamp(24px, 4vw, 40px) clamp(20px, 4vw, 40px); margin-top: 18px;
   box-shadow: var(--shadow); }
@@ -381,6 +410,8 @@ button.badge:hover { border-color: var(--accent-2); }
   .stat-card.artists { grid-column: 1 / -1; }
 }
 @media (max-width: 640px) {
+  .update-wrap { position: static; }  /* 面板改为贴着顶栏右侧，避免左边被切掉 */
+  .update-panel { right: 14px; }
   .stat-card.wide { grid-column: span 1; }
   .fav-toggle { margin-left: 0; }
   .hero .sub { display: none; }
