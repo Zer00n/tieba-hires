@@ -5,7 +5,7 @@ const $ = (s) => document.querySelector(s);
 const grid = $("#grid"), skeletons = $("#skeletons"), empty = $("#empty");
 const pager = $("#pager"), resultInfo = $("#resultInfo"), exportBtn = $("#exportBtn");
 
-const state = { q: "", singer_type: "", region: "", period: "", fav: false, read: "", page: 1 };
+const state = { q: "", singer_type: "", region: "", period: "", fav: false, read: "", sort: "new", page: 1 };
 const TYPE_CHIPS  = ["", "男歌手", "女歌手", "组合", "未知"];
 const REGION_CHIPS = ["", "内地", "港澳台", "日韩", "欧美", "其他", "未知"];
 const PERIOD_CHIPS = [["", "全部"], ["7", "7天"], ["30", "30天"], ["90", "90天"], ["180", "180天"]];
@@ -43,7 +43,7 @@ themeBtn.addEventListener("click", () =>
 /* ---------- 筛选 chips ---------- */
 function buildChips(el, items, key, labels) {
   el.innerHTML = items.map((v) => {
-    const label = labels ? labels.get(v) : v;
+    const label = labels ? labels.get(v) : v || "全部";
     return `<button class="chip${state[key] === v ? " active" : ""}"
       data-v="${esc(v)}">${esc(label)}</button>`;
   }).join("");
@@ -80,6 +80,15 @@ unreadToggle.addEventListener("click", () => {
   load();
 });
 
+/* 排序（导出 CSV 用同样的顺序） */
+const sortSel = $("#sortSel");
+sortSel.value = state.sort;  // 浏览器刷新时可能保留上次的选项，这里对齐
+sortSel.addEventListener("change", () => {
+  state.sort = sortSel.value;
+  state.page = 1;
+  load();
+});
+
 /* ---------- 搜索 ---------- */
 const qInput = $("#q"), clearBtn = $("#clearBtn");
 let timer;
@@ -96,7 +105,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/" && document.activeElement !== qInput) { e.preventDefault(); qInput.focus(); }
   if (e.key === "Escape") closeDrawer();
   if (e.key.toLowerCase() === "t" && !e.metaKey && !e.ctrlKey &&
-      document.activeElement.tagName !== "INPUT")
+      !["INPUT", "SELECT"].includes(document.activeElement.tagName))
     themeBtn.click();
 });
 
@@ -156,6 +165,7 @@ function render(data) {
         <div class="badges">
           <span class="badge ${BADGE_CLASS[r.singer_type] || "t-n"}">${esc(r.singer_type)}</span>
           <span class="badge">${esc(r.region)}</span>
+          ${r.matched_name ? `<span class="badge">${esc(r.matched_name)}</span>` : ""}
         </div>
         ${r.is_read ? `<span class="read-flag">✓ 已读</span>` : ""}
       </div>
@@ -165,8 +175,10 @@ function render(data) {
         <div class="card-snippet">${esc(r.snippet) || "（无正文摘要）"}</div>
         <div class="card-meta">
           <span class="author">${esc(r.author || "匿名")}</span>
-          <span>${esc(r.time_str)}</span>
-          ${r.img_count ? `<span class="imgs-count">🖼 ${r.img_count}</span>` : ""}
+          <span>${state.sort === "reply" && r.last_time
+            ? "回复于 " + esc(r.last_time_str) : esc(r.time_str)}</span>
+          <span class="counts">${r.reply_num != null ? `💬 ${r.reply_num}` : ""}
+            ${r.img_count ? `🖼 ${r.img_count}` : ""}</span>
         </div>
       </div>
     </article>`).join("");

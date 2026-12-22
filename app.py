@@ -7,13 +7,14 @@
   浏览器打开 http://127.0.0.1:5000
 
 API:
-  GET  /api/posts?q=&singer_type=&region=&period=&fav=&page=  帖子列表
+  GET  /api/posts?q=&singer_type=&region=&period=&fav=&sort=&page=  帖子列表
+                                      sort: new/old/reply/hot/artist
   GET  /api/post/<tid>                                        帖子详情
   GET  /api/stats                                             统计仪表盘
   POST /api/fav/<tid>                                         切换收藏
   POST /api/read/<tid>                                        标记已读（{"read": false} 撤销）
   GET  /img?src=...                                           贴吧图片代理（绕防盗链）
-  GET  /export?...                                            按当前筛选导出 CSV
+  GET  /export?...                                            按当前筛选与排序导出 CSV
 """
 import csv
 import hashlib
@@ -207,12 +208,13 @@ def export_csv():
     buf = io.StringIO()
     buf.write("\ufeff")  # Excel 识别 UTF-8 用
     writer = csv.writer(buf)
-    writer.writerow(["标题", "链接", "作者", "发布时间", "歌手类型", "地区",
-                     "收藏", "图片数", "内容摘要"])
+    writer.writerow(["标题", "链接", "作者", "发布时间", "艺人", "歌手类型", "地区",
+                     "回复数", "收藏", "图片数", "内容摘要"])
     for r in enrich(rows, snippet_len=500, with_content=True):
         writer.writerow([
             csv_safe(r["title"]), r["url"], csv_safe(r["author"]), r["time_str"],
-            r["singer_type"], r["region"], "是" if r["fav"] else "",
+            csv_safe(r["matched_name"]), r["singer_type"], r["region"],
+            "" if r["reply_num"] is None else r["reply_num"], "是" if r["fav"] else "",
             r["img_count"], csv_safe((r.get("content") or "")[:500]),
         ])
     return Response(

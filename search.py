@@ -1,12 +1,40 @@
 # -*- coding: utf-8 -*-
-"""查询层：搜索、筛选、分页与统计。只依赖标准库 + db.py，可独立测试。"""
+"""查询层：搜索、筛选、排序、分页与统计。可独立测试。"""
 import json
 import time
 from datetime import datetime
+from functools import lru_cache
+
+from pypinyin import lazy_pinyin
 
 from db import get_db
 
 PER_PAGE = 24
+
+# 排序方式。同一时间的帖子再按 tid 排，保证翻页时顺序固定；没有数据的排在最后。
+NEWEST = "p.post_time DESC, p.tid DESC"
+SORTS = {
+    "new": NEWEST,                                                    # 最新发帖
+    "old": "p.post_time ASC, p.tid ASC",                              # 最早发帖
+    "reply": f"p.last_time DESC, {NEWEST}",                           # 最近回复
+    "hot": f"p.reply_num DESC, {NEWEST}",                             # 回复最多
+    "artist": "p.matched_name IS NULL, pinyin_key(p.matched_name),"   # 艺人 A-Z
+              f" p.matched_name, {NEWEST}",
+}
+
+# 用作姓氏时读音不同的字，pypinyin 默认给的是常用读音
+SURNAME_PINYIN = {"单": "shan", "曾": "zeng", "解": "xie", "仇": "qiu", "查": "zha", "区": "ou",
+                  "翟": "zhai", "覃": "qin"}
+
+
+@lru_cache(maxsize=None)
+def pinyin_key(name):
+    """艺人名的排序键：中文转拼音，去掉符号和空格，与英文名混排成 A-Z。"""
+    if not name:
+        return ""
+    head = SURNAME_PINYIN.get(name[0], "")
+    text = head + "".join(lazy_pinyin(name[1:] if head else name))
+    return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
 def parse_images(raw):
@@ -62,10 +90,12 @@ def run_search(args, limit=None, offset=0):
     where, params = build_filters(args)
     add_keywords(args.get("q") or "", where, params)
     base = "FROM posts p" + (" WHERE " + " AND ".join(where) if where else "")
+    order = SORTS.get(args.get("sort") or "", NEWEST)  # 只取白名单里的写法，不拼接用户输入
     db = get_db()
+    db.create_function("pinyin_key", 1, pinyin_key, deterministic=True)
     total = db.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
     rows = db.execute(
-        f"SELECT p.* {base} ORDER BY p.post_time DESC LIMIT ? OFFSET ?",
+        f"SELECT p.* {base} ORDER BY {order} LIMIT ? OFFSET ?",
         params + [limit or PER_PAGE, offset],
     ).fetchall()
     db.close()
@@ -89,6 +119,7 @@ def enrich(rows, snippet_len=150, with_content=False):
         d["img_count"] = len(imgs)
         d["first_img"] = imgs[0] if imgs else ""
         d["time_str"] = fmt_time(d.get("post_time"))
+        d["last_time_str"] = fmt_time(d.get("last_time"))
         if not with_content:
             d.pop("content", None)
         d.pop("images", None)

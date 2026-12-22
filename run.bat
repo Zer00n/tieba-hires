@@ -17,7 +17,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -c "import aiotieba, flask, requests" >nul 2>nul
+python -c "import aiotieba, flask, requests, pypinyin" >nul 2>nul
 if errorlevel 1 (
     python -c "import sys; sys.exit(sys.version_info < (3, 11))"
     if errorlevel 1 (
@@ -27,7 +27,7 @@ if errorlevel 1 (
     )
     echo  [提示] 首次运行，正在安装依赖，请稍候（约 1-2 分钟）...
     python -m pip install -r requirements.txt
-    python -c "import aiotieba, flask, requests" >nul 2>nul
+    python -c "import aiotieba, flask, requests, pypinyin" >nul 2>nul
     if errorlevel 1 (
         echo  [错误] 依赖安装失败，请检查网络后重新运行本脚本
         pause

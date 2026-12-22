@@ -7,6 +7,7 @@ hires 吧帖子采集脚本（按发布时间/最新排序，抓取最近 N 个�
   python crawler.py --months 3             # 抓取最近 3 个月
   python crawler.py --kw hires --months 6  # 指定吧名与时间范围
   python crawler.py --reclassify           # 扩充 singers.json 后，对已入库标题重新分类
+  python crawler.py --check                # 不写库，只核对本地与贴吧的帖子和顺序是否一致
   python crawler.py --retry-failed         # 重抓正文为空、或因多次报错被跳过的帖子
 
 数据存入同目录下的 hires.db (SQLite)。
@@ -92,6 +93,49 @@ def fmt_time(ts) -> str:
         return "未知时间"
 
 
+def compare_with_site(db, site, pinned):
+    """把贴吧返回的列表与本地"最新发帖"排序逐条对比。
+
+    site: 按贴吧返回顺序排列的 [(tid, 发布时间)]，不含置顶帖；只比较它覆盖到的时间段。
+    """
+    since = min(created for _, created in site)
+    local = [r[0] for r in db.execute(
+        "SELECT tid FROM posts WHERE post_time >= ? ORDER BY post_time DESC, tid DESC", (since,)
+    ) if r[0] not in pinned]
+    site_tids = [tid for tid, _ in site]
+    in_site, in_local = set(site_tids), set(local)
+    common_site = [t for t in site_tids if t in in_local]
+    common_local = [t for t in local if t in in_site]
+    return {
+        "site": len(site_tids),
+        "local": len(local),
+        "missing": [t for t in site_tids if t not in in_local],
+        "extra": [t for t in local if t not in in_site],
+        "moved": sum(a != b for a, b in zip(common_site, common_local)),
+        "unsorted": sum(a[1] < b[1] for a, b in zip(site, site[1:])),
+    }
+
+
+def print_comparison(db, site, pinned):
+    if not site:
+        print("\n没有取到贴吧列表，无法核对顺序")
+        return
+    r = compare_with_site(db, site, pinned)
+
+    def sample(tids):
+        return "，例如 " + "、".join(f"tieba.baidu.com/p/{t}" for t in tids[:3]) if tids else ""
+
+    print(f"\n与贴吧「按发布时间」列表核对（{fmt_time(min(c for _, c in site))} 至今，不含置顶）：")
+    print(f"  贴吧 {r['site']} 条，本地 {r['local']} 条")
+    print(f"  本地缺少 {len(r['missing'])} 条{sample(r['missing'])}")
+    print(f"  本地多出 {len(r['extra'])} 条{sample(r['extra'])}"
+          + ("（多为贴吧上已删除的帖子，本地会保留）" if r["extra"] else ""))
+    print("  两边都有的帖子，先后顺序" + (
+        "完全一致" if not r["moved"] else f"有 {r['moved']} 个位置不同"))
+    if r["unsorted"]:
+        print(f"  注意：贴吧返回的列表本身有 {r['unsorted']} 处不是按发布时间排列的")
+
+
 async def crawl(args):
     cutoff = int((datetime.now() - timedelta(days=30 * args.months)).timestamp())
     db = get_db()
@@ -104,10 +148,11 @@ async def crawl(args):
     except AttributeError:
         sort = 1
 
-    if args.retry_failed:
+    if args.retry_failed and not args.check:
         print(f"已将 {reset_failed(db)} 条空正文或多次失败的帖子放回待抓取队列")
 
     new_tids = []
+    site, seen, pinned = [], set(), set()  # 贴吧列表的原始顺序，用于最后核对
     list_failed = False
     async with aiotieba.Client() as client:
         # ---------- 第一步：抓取帖子列表 ----------
@@ -126,22 +171,33 @@ async def crawl(args):
                 break
 
             page_new = 0
+            last_created = None
             for t in objs:
                 if getattr(t, "is_livepost", False):
                     continue
-                if (getattr(t, "create_time", 0) or 0) < cutoff:
-                    if getattr(t, "is_top", False):
-                        continue  # 置顶帖不按时间排，早于截止时间不代表后面没有新帖
-                    stop = True  # 已按发布时间排序，遇到更早的即可停止
-                    break
-                if t.tid in known or t.tid in new_tids:
+                created = getattr(t, "create_time", 0) or 0
+                is_top = getattr(t, "is_top", False)
+                if is_top:
+                    pinned.add(t.tid)  # 置顶帖不按时间排，不参与停止判断和顺序核对
+                else:
+                    last_created = created
+                if created < cutoff or t.tid in seen:
+                    continue
+                seen.add(t.tid)
+                if not is_top:
+                    site.append((t.tid, created))
+                if args.check:
+                    continue
+                if t.tid in known:  # 已有的帖子只更新会变化的回复数据
+                    db.execute("UPDATE posts SET reply_num=?, last_time=? WHERE tid=?",
+                               (t.reply_num, t.last_time or None, t.tid))
                     continue
                 info = classify(t.title or "")
                 db.execute(
                     "INSERT OR IGNORE INTO posts"
                     " (tid, title, url, author, post_time, singer_type, region,"
-                    "  matched_name, crawled_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    "  matched_name, crawled_at, reply_num, last_time)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         t.tid,
                         (t.title or "").strip(),
@@ -153,6 +209,8 @@ async def crawl(args):
                         info["region"],
                         info["matched"],
                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        t.reply_num,
+                        t.last_time or None,
                     ),
                 )
                 new_tids.append(t.tid)
@@ -166,6 +224,9 @@ async def crawl(args):
                           if not getattr(t, "is_top", False)), default=None)
             print(f"列表第 {pn} 页: 本页新增 {page_new} 条"
                   f"（累计新增 {len(new_tids)}，本页最早发帖 {fmt_time(oldest)}）")
+            # 看本页最后一条而不是遇到旧帖就停：列表里偶尔插进一条旧帖时不会漏掉后面的新帖
+            if last_created is not None and last_created < cutoff:
+                stop = True
             if stop:
                 break
             page = getattr(threads, "page", None)
@@ -174,6 +235,13 @@ async def crawl(args):
                 break
             pn += 1
             await asyncio.sleep(random.uniform(args.sleep_min, args.sleep_max))
+
+        print_comparison(db, site, pinned)
+        if args.check:
+            if list_failed:
+                print("注意：帖子列表没有取完，以上只核对了已取到的部分。")
+            db.close()
+            return
 
         # ---------- 第二步：抓取正文与图片 ----------
         todo = db.execute(
@@ -251,6 +319,8 @@ def main():
     parser.add_argument("--limit", type=int, default=2000, help="单次运行最多新增帖子数")
     parser.add_argument("--sleep-min", type=float, default=2.0, help="请求最小间隔秒数")
     parser.add_argument("--sleep-max", type=float, default=4.0, help="请求最大间隔秒数")
+    parser.add_argument("--check", action="store_true",
+                        help="不写库，只核对本地与贴吧的帖子和顺序是否一致")
     parser.add_argument("--retry-failed", action="store_true",
                         help="重抓正文为空、或因多次报错被跳过的帖子")
     parser.add_argument("--reclassify", action="store_true",

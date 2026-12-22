@@ -25,7 +25,7 @@ import crawler  # noqa: E402
 import db  # noqa: E402
 import mistral_classify as llm  # noqa: E402
 from classifier import classify  # noqa: E402
-from search import run_search  # noqa: E402
+from search import pinyin_key, run_search  # noqa: E402
 
 DAY = 86400
 JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 64
@@ -99,7 +99,7 @@ def ok_posts(text="正文"):
 class CrawlerTest(Base):
     def crawl(self, threads=None, posts=None, **kw):
         args = dict(kw="hires", months=6, rn=100, max_pages=5, limit=2000,
-                    sleep_min=0, sleep_max=0, retry_failed=False)
+                    sleep_min=0, sleep_max=0, retry_failed=False, check=False)
         args.update(kw)
         attrs = {}
         if threads:
@@ -171,6 +171,56 @@ class CrawlerTest(Base):
         self.assertEqual([r[0] for r in con.execute("SELECT tid FROM posts")], [2])
         con.close()
 
+    def test_stray_old_thread_does_not_stop_crawl(self):
+        now = int(time.time())
+        pages = {1: [(1, 1), (2, 400), (3, 2)], 2: [(4, 3), (5, 300)], 3: [(6, 301)]}
+        asked = []
+
+        def threads(pn):
+            asked.append(pn)
+            return Threads([Thread(title="a", tid=t, pid=t, create_time=now - d * DAY)
+                            for t, d in pages[pn]], Page_t(has_more=True))
+        out = self.crawl(threads, lambda tid: ok_posts())
+        self.assertEqual(asked, [1, 2])
+        self.assertIn("贴吧 3 条，本地 3 条", out)
+        self.assertIn("先后顺序完全一致", out)
+
+    def test_known_thread_reply_data_updated(self):
+        now = int(time.time())
+        self.add(1, "a", post_time=now - DAY, has_detail=1, content="x", fav=1)
+
+        def threads(pn):
+            return Threads([Thread(title="a", tid=1, pid=1, create_time=now - DAY,
+                                   reply_num=7, last_time=now)], Page_t(has_more=False))
+        self.crawl(threads)
+        row = self.row(1)
+        self.assertEqual((row["reply_num"], row["last_time"], row["fav"], row["content"]),
+                         (7, now, 1, "x"))
+
+    def test_check_reports_difference_without_writing(self):
+        now = int(time.time())
+        self.add(1, "a", post_time=now - 10)
+        self.add(2, "已删除", post_time=now - 20)
+        self.add(3, "b", post_time=now - 30)
+        self.add(5, "c", post_time=now - 40)
+        listed = [(9, 900 * DAY, True), (4, 5, False), (3, 30, False), (1, 10, False),
+                  (5, 40, False)]
+
+        def threads(pn):
+            return Threads([Thread(title="t", tid=t, pid=t, is_top=top, create_time=now - ago)
+                            for t, ago, top in listed], Page_t(has_more=False))
+
+        def no_detail(tid):
+            raise AssertionError("--check 不应抓正文")
+        out = self.crawl(threads, no_detail, check=True)
+        for text in ("贴吧 4 条，本地 4 条", "本地缺少 1 条，例如 tieba.baidu.com/p/4",
+                     "本地多出 1 条，例如 tieba.baidu.com/p/2", "有 2 个位置不同",
+                     "有 1 处不是按发布时间排列"):
+            self.assertIn(text, out)
+        con = db.get_db()
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM posts").fetchone()[0], 4)
+        con.close()
+
     def test_each_post_committed(self):
         """抓取途中网页要能写库：每条提交后不应持有写锁。"""
         for i in range(3):
@@ -229,6 +279,27 @@ class SearchTest(Base):
         for q, want in [("王菲", 1), ("七里香", 1), ("flac", 1), ("二楼", 1), ("无损", 2),
                         ("王菲 二楼", 1), ("王菲 七里香", 0), ("0%", 1), ("_", 0), ("", 2)]:
             self.assertEqual(run_search({"q": q})[1], want, q)
+
+
+class SortTest(Base):
+    def test_sorts(self):
+        rows = [(1, "周杰伦", 5, 100), (2, None, 9, 900), (3, "Adele", None, None),
+                (4, "蔡依林", 1, 500), (5, "周杰伦", 0, 50), (6, "单依纯", 5, 200)]
+        for tid, name, replies, last in rows:
+            self.add(tid, "t", matched_name=name, reply_num=replies, last_time=last,
+                     post_time=1000 if tid in (4, 5) else 1000 + tid)
+        want = {"new": [6, 3, 2, 1, 5, 4], "old": [4, 5, 1, 2, 3, 6],
+                "reply": [2, 4, 6, 1, 5, 3], "hot": [2, 6, 1, 4, 5, 3],
+                "artist": [3, 4, 6, 1, 5, 2]}
+        want["; DROP TABLE posts"] = want[""] = want["new"]
+        for sort, tids in want.items():
+            self.assertEqual([r["tid"] for r in run_search({"sort": sort})[0]], tids, sort)
+            paged = [run_search({"sort": sort}, limit=1, offset=i)[0][0]["tid"] for i in range(6)]
+            self.assertEqual(paged, tids, sort)
+
+    def test_pinyin_key(self):
+        self.assertEqual([pinyin_key(n) for n in ("S.H.E", "(G)I-DLE", "曾轶可", "朴树", None)],
+                         ["she", "gidle", "zengyike", "pushu", ""])
 
 
 class ClassifierTest(unittest.TestCase):

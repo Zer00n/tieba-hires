@@ -76,7 +76,18 @@
   <!-- 结果工具条 -->
   <section class="toolbar">
     <span id="resultInfo">加载中…</span>
-    <a id="exportBtn" class="ghost-btn" href="/export">↓ 导出 CSV</a>
+    <div class="toolbar-actions">
+      <label class="ghost-btn sort-btn" title="选择排序方式">排序
+        <select id="sortSel" aria-label="排序方式">
+          <option value="new">最新发帖</option>
+          <option value="old">最早发帖</option>
+          <option value="reply">最近回复</option>
+          <option value="hot">回复最多</option>
+          <option value="artist">艺人名称 A-Z</option>
+        </select>
+      </label>
+      <a id="exportBtn" class="ghost-btn" href="/export">↓ 导出 CSV</a>
+    </div>
   </section>
 
   <!-- 卡片网格 -->
