@@ -21,6 +21,8 @@ DeepSeek / 智谱 / OpenAI 等），通过环境变量切换：
 
 处理过的标题会记下时间，下次不再重复发送。换了模型想重跑：
   python mistral_classify.py --retry
+让大模型补认所有还没有艺人名的标题（条数较多，会增加用量）：
+  python mistral_classify.py --artists
 """
 import argparse
 import json
@@ -31,6 +33,7 @@ from datetime import datetime
 
 import requests
 
+from classifier import canonical_name, load_dict
 from db import get_db
 
 API_URL = os.environ.get(
@@ -46,19 +49,22 @@ MAX_RETRIES = 3  # 限流、超时、服务端错误的重试次数
 
 SINGER_TYPES = ("男歌手", "女歌手", "组合")
 REGIONS = ("内地", "港澳台", "日韩", "欧美", "其他")
+NOT_ARTIST = {"未知", "无", "群星", "合辑", "various artists", "unknown", "none", "null"}
 
 PROMPT = """你是音乐数据标注员。下面是百度贴吧 hires 吧（分享 Hi-Res 无损音乐为主）的帖子标题列表。
 请判断每个标题主要讨论的歌手/音乐人，返回分类结果。
 
 singer_type 取值: "男歌手" / "女歌手" / "组合" / "未知"
 region 取值: "内地" / "港澳台" / "日韩" / "欧美" / "其他" / "未知"
+artist: 主要歌手/组合的名字。华人用简体中文名，其他用最通行的名字；有多位时只写第一位
 
 规则:
 - 组合、乐队、男团、女团一律归 "组合"
 - 判断依据是标题中提到的歌手名或明显线索；完全无法判断才用 "未知"
+- 标题没有提到具体歌手、只提到器材或求助、或你不确定时，artist 写 ""，不要猜
 
 只输出 JSON，格式:
-{"results": [{"tid": 帖子ID, "singer_type": "...", "region": "..."}]}
+{"results": [{"tid": 帖子ID, "singer_type": "...", "region": "...", "artist": "..."}]}
 
 标题列表:
 {titles}
@@ -102,6 +108,14 @@ def call_api(api_key, payload):
     raise RuntimeError(error)
 
 
+def clean_artist(name) -> str:
+    """整理模型给出的艺人名，统一成词典写法；无效时返回空串。"""
+    name = name.strip() if isinstance(name, str) else ""
+    if not name or len(name) > 40 or name.lower() in NOT_ARTIST:
+        return ""
+    return canonical_name(name)
+
+
 def parse_results(content, tids):
     """从模型回复里取出分类结果，丢弃格式不对或不属于本批的条目。"""
     start, end = content.find("{"), content.rfind("}")
@@ -120,12 +134,16 @@ def parse_results(content, tids):
             continue
         if tid in tids:
             st, rg = item.get("singer_type"), item.get("region")
-            out[tid] = (st if st in SINGER_TYPES else None, rg if rg in REGIONS else None)
+            artist = clean_artist(item.get("artist"))
+            known = load_dict().get(artist)
+            if known:  # 词典里有的艺人，类型和地区以词典为准
+                st, rg = known.get("gender"), known.get("region")
+            out[tid] = (st if st in SINGER_TYPES else None, rg if rg in REGIONS else None, artist)
     return out
 
 
 def classify_batch(api_key, batch):
-    """返回 {tid: (singer_type 或 None, region 或 None)}。"""
+    """返回 {tid: (singer_type 或 None, region 或 None, 艺人名或空串)}。"""
     payload = {
         "model": MODEL,
         "temperature": 0,
@@ -150,16 +168,18 @@ def main():
     parser = argparse.ArgumentParser(description="用大模型补全未知分类")
     parser.add_argument("--retry", action="store_true",
                         help="连同以前发送过、仍为未知的标题一起重新发送")
+    parser.add_argument("--artists", action="store_true",
+                        help="同时发送所有还没有艺人名的标题，用于补全艺人")
     args = parser.parse_args()
     if not API_KEY:
         sys.exit("请先设置环境变量 LLM_API_KEY（或 MISTRAL_API_KEY）")
 
     db = get_db()
     unknown = "(singer_type='未知' OR region='未知')"
-    rows = db.execute(
-        f"SELECT tid, title FROM posts WHERE {unknown}"
-        + ("" if args.retry else " AND llm_tried_at IS NULL")
-    ).fetchall()
+    where = unknown if args.retry else f"({unknown} AND llm_tried_at IS NULL)"
+    if args.artists:
+        where += " OR (matched_name IS NULL AND llm_artist IS NULL)"
+    rows = db.execute(f"SELECT tid, title FROM posts WHERE {where}").fetchall()
     if not rows:
         print("没有待智能分类的标题。以前发送过仍为未知的，可加 --retry 重新发送。")
         db.close()
@@ -179,7 +199,7 @@ def main():
             print(f"本批调用失败，跳过: {e}")
             continue
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for tid, (st, rg) in results.items():
+        for tid, (st, rg, artist) in results.items():
             # 只填补仍为"未知"的字段，不覆盖已有分类；原始结果另存，供重新分类时兜底
             db.execute(
                 "UPDATE posts SET"
@@ -188,9 +208,10 @@ def main():
                 " region = CASE WHEN region='未知' THEN COALESCE(?, '未知') ELSE region END,"
                 " llm_singer_type = COALESCE(?, llm_singer_type),"
                 " llm_region = COALESCE(?, llm_region),"
+                " llm_artist = ?,"
                 " llm_tried_at = ?"
                 " WHERE tid=?",
-                (st, rg, st, rg, now, tid),
+                (st, rg, st, rg, artist, now, tid),
             )
         db.commit()
         done += len(results)

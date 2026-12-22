@@ -71,11 +71,18 @@
       <div class="stat-label" style="margin-bottom:10px">地区分布</div>
       <div class="dist" id="stDist"></div>
     </div>
+    <div class="stat-card glass artists" id="artistCard" hidden>
+      <div class="stat-label" style="margin-bottom:10px">帖子最多的艺人 · 点击筛选</div>
+      <div class="chips" id="stArtists"></div>
+    </div>
   </section>
 
   <!-- 结果工具条 -->
   <section class="toolbar">
-    <span id="resultInfo">加载中…</span>
+    <div class="toolbar-info">
+      <span id="resultInfo">加载中…</span>
+      <button id="artistClear" class="chip active" title="取消艺人筛选" hidden></button>
+    </div>
     <div class="toolbar-actions">
       <label class="ghost-btn sort-btn" title="选择排序方式">排序
         <select id="sortSel" aria-label="排序方式">

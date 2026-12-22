@@ -7,6 +7,8 @@ hires 吧帖子采集脚本（按发布时间/最新排序，抓取最近 N 个�
   python crawler.py --months 3             # 抓取最近 3 个月
   python crawler.py --kw hires --months 6  # 指定吧名与时间范围
   python crawler.py --reclassify           # 扩充 singers.json 后，对已入库标题重新分类
+  python crawler.py --fast                 # 只抓列表（约 1 分钟），正文用列表自带的内容
+  python crawler.py --refresh 7            # 重抓最近 7 天帖子的正文和楼主回复
   python crawler.py --check                # 不写库，只核对本地与贴吧的帖子和顺序是否一致
   python crawler.py --retry-failed         # 重抓正文为空、或因多次报错被跳过的帖子
 
@@ -19,6 +21,7 @@ import json
 import os
 import random
 import sys
+import time
 from datetime import datetime, timedelta
 
 import aiohttp
@@ -69,6 +72,31 @@ def reset_failed(db) -> int:
     )
     db.commit()
     return cur.rowcount
+
+
+def read_contents(contents):
+    """从 aiotieba 的内容对象取出 (正文, 原图链接列表, 首图的小图链接)。"""
+    text = (getattr(contents, "text", "") or "").strip()
+    images, thumb = [], None
+    for im in getattr(contents, "imgs", None) or []:
+        small, big = getattr(im, "src", ""), getattr(im, "big_src", "")
+        full = getattr(im, "origin_src", "") or big or small
+        if full:
+            if not images:
+                thumb = small or big or None
+            images.append(full)
+    return text, images, thumb
+
+
+def read_lz_replies(posts_list) -> str:
+    """拼接楼主在后续楼层的回复。补充说明、更新、答疑常在这里，而请求本来就已取回前 30 楼。"""
+    parts = []
+    for p in posts_list:
+        if getattr(p, "is_thread_author", False) and getattr(p, "floor", 1) != 1:
+            text = read_contents(getattr(p, "contents", None))[0]
+            if text:
+                parts.append(f"【{p.floor} 楼】{text}")
+    return "\n\n".join(parts)
 
 
 def is_network_error(e) -> bool:
@@ -151,7 +179,14 @@ async def crawl(args):
     if args.retry_failed and not args.check:
         print(f"已将 {reset_failed(db)} 条空正文或多次失败的帖子放回待抓取队列")
 
+    if args.refresh and not args.check:
+        cur = db.execute("UPDATE posts SET has_detail = 0 WHERE has_detail = 1 AND post_time >= ?",
+                         (int(time.time()) - args.refresh * 86400,))
+        db.commit()
+        print(f"已将最近 {args.refresh} 天的 {cur.rowcount} 条帖子放回待抓取队列")
+
     new_tids = []
+    from_list = {}  # tid -> 列表自带的 (正文, 图片数)，用于和详情对比是否完整
     site, seen, pinned = [], set(), set()  # 贴吧列表的原始顺序，用于最后核对
     list_failed = False
     async with aiotieba.Client() as client:
@@ -188,16 +223,23 @@ async def crawl(args):
                     site.append((t.tid, created))
                 if args.check:
                     continue
-                if t.tid in known:  # 已有的帖子只更新会变化的回复数据
-                    db.execute("UPDATE posts SET reply_num=?, last_time=? WHERE tid=?",
-                               (t.reply_num, t.last_time or None, t.tid))
+                # 列表自带首楼内容，先入库，抓完列表就能搜正文、看封面，不必等逐帖抓取
+                text, imgs, thumb = read_contents(getattr(t, "contents", None))
+                from_list[t.tid] = (text, len(imgs))
+                images = json.dumps(imgs, ensure_ascii=False)
+                if t.tid in known:  # 已有的帖子：更新回复数据，补上缺少的内容，不覆盖已抓到的正文
+                    db.execute(
+                        "UPDATE posts SET reply_num=?, last_time=?, thumb=COALESCE(thumb, ?),"
+                        " content=COALESCE(NULLIF(content, ''), ?),"
+                        " images=COALESCE(NULLIF(images, '[]'), ?) WHERE tid=?",
+                        (t.reply_num, t.last_time or None, thumb, text, images, t.tid))
                     continue
                 info = classify(t.title or "")
                 db.execute(
                     "INSERT OR IGNORE INTO posts"
                     " (tid, title, url, author, post_time, singer_type, region,"
-                    "  matched_name, crawled_at, reply_num, last_time)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "  matched_name, crawled_at, reply_num, last_time, content, images, thumb)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         t.tid,
                         (t.title or "").strip(),
@@ -211,6 +253,9 @@ async def crawl(args):
                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         t.reply_num,
                         t.last_time or None,
+                        text,
+                        images,
+                        thumb,
                     ),
                 )
                 new_tids.append(t.tid)
@@ -249,8 +294,15 @@ async def crawl(args):
             " AND COALESCE(detail_fails, 0) < ? ORDER BY post_time DESC",
             (cutoff, MAX_DETAIL_FAILS),
         ).fetchall()
-        print(f"\n开始抓取正文与图片，共 {len(todo)} 条待处理")
+        if args.fast:
+            print(f"\n已跳过逐帖抓取（--fast），{len(todo)} 条留待下次完整抓取")
+            todo = []
+        elif todo:
+            minutes = len(todo) * (args.sleep_min + args.sleep_max) / 2 / 60
+            print(f"\n列表内容已可在网页中搜索。开始逐帖抓取完整正文与楼主回复，"
+                  f"共 {len(todo)} 条，预计约 {max(1, round(minutes))} 分钟，可随时中断")
         ok = fail = streak = 0
+        compared = same_text = same_images = 0
         for i, row in enumerate(todo, 1):
             tid = row["tid"]
             try:
@@ -265,19 +317,17 @@ async def crawl(args):
                         break
                 if first is None:
                     first = posts_list[0]
-                text, imgs = "", []
-                contents = getattr(first, "contents", None)
-                if contents is not None:
-                    text = (getattr(contents, "text", "") or "").strip()
-                    for im in getattr(contents, "imgs", []) or []:
-                        src = getattr(im, "origin_src", "") or getattr(im, "big_src", "") \
-                            or getattr(im, "src", "")
-                        if src:
-                            imgs.append(src)
+                text, imgs, thumb = read_contents(getattr(first, "contents", None))
                 db.execute(
-                    "UPDATE posts SET content=?, images=?, has_detail=1 WHERE tid=?",
-                    (text, json.dumps(imgs, ensure_ascii=False), tid),
+                    "UPDATE posts SET content=?, images=?, thumb=COALESCE(?, thumb),"
+                    " lz_replies=?, has_detail=1 WHERE tid=?",
+                    (text, json.dumps(imgs, ensure_ascii=False), thumb,
+                     read_lz_replies(posts_list), tid),
                 )
+                if tid in from_list:
+                    compared += 1
+                    same_text += "".join(text.split()) == "".join(from_list[tid][0].split())
+                    same_images += len(imgs) == from_list[tid][1]
                 ok += 1
                 streak = 0
             except Exception as e:  # noqa: BLE001
@@ -303,6 +353,11 @@ async def crawl(args):
     total = db.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
     if list_failed:
         print("\n注意：帖子列表没有抓完，请稍后重新运行补齐。")
+    if compared:
+        print(f"\n列表自带内容与完整抓取对比：正文一致 {same_text}/{compared}，"
+              f"图片数一致 {same_images}/{compared}")
+        print("  如果两项都接近全部一致，日常更新可以只用 python crawler.py --fast，"
+              "代价是没有楼主回复")
     print(f"\n完成！库内共 {total} 条帖子。分类分布：")
     for s in stats:
         print(f"  {s['singer_type']} / {s['region']}: {s['n']} 条")
@@ -319,6 +374,10 @@ def main():
     parser.add_argument("--limit", type=int, default=2000, help="单次运行最多新增帖子数")
     parser.add_argument("--sleep-min", type=float, default=2.0, help="请求最小间隔秒数")
     parser.add_argument("--sleep-max", type=float, default=4.0, help="请求最大间隔秒数")
+    parser.add_argument("--fast", action="store_true",
+                        help="只抓列表，正文用列表自带的内容，不逐帖抓取")
+    parser.add_argument("--refresh", type=int, default=0, metavar="天数",
+                        help="重抓最近 N 天帖子的正文和楼主回复")
     parser.add_argument("--check", action="store_true",
                         help="不写库，只核对本地与贴吧的帖子和顺序是否一致")
     parser.add_argument("--retry-failed", action="store_true",

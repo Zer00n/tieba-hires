@@ -7,7 +7,7 @@
   浏览器打开 http://127.0.0.1:5000
 
 API:
-  GET  /api/posts?q=&singer_type=&region=&period=&fav=&sort=&page=  帖子列表
+  GET  /api/posts?q=&artist=&singer_type=&region=&period=&fav=&sort=&page=  帖子列表
                                       sort: new/old/reply/hot/artist
   GET  /api/post/<tid>                                        帖子详情
   GET  /api/stats                                             统计仪表盘
@@ -39,6 +39,7 @@ os.makedirs(IMG_CACHE, exist_ok=True)
 IMG_HOSTS = ("baidu.com", "bdimg.com", "bdstatic.com")
 IMG_MAX_BYTES = 40 * 1024 * 1024
 IMG_MAX_REDIRECTS = 3
+IMG_MAX_AGE = 30 * 86400  # 同一链接的图片不会变，让浏览器缓存 30 天，翻页时不再重复请求
 IMG_EXTS = (".jpg", ".png", ".gif", ".webp", ".bmp", ".jpeg")  # .jpeg 为 V1.0 的旧缓存
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -162,7 +163,7 @@ def fetch_image(url: str) -> bytes:
 
 
 def send_image(name: str):
-    resp = send_from_directory(IMG_CACHE, name)
+    resp = send_from_directory(IMG_CACHE, name, max_age=IMG_MAX_AGE)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
 
@@ -209,13 +210,14 @@ def export_csv():
     buf.write("\ufeff")  # Excel 识别 UTF-8 用
     writer = csv.writer(buf)
     writer.writerow(["标题", "链接", "作者", "发布时间", "艺人", "歌手类型", "地区",
-                     "回复数", "收藏", "图片数", "内容摘要"])
+                     "回复数", "收藏", "图片数", "内容摘要", "楼主回复"])
     for r in enrich(rows, snippet_len=500, with_content=True):
         writer.writerow([
             csv_safe(r["title"]), r["url"], csv_safe(r["author"]), r["time_str"],
-            csv_safe(r["matched_name"]), r["singer_type"], r["region"],
+            csv_safe(r["artist"]), r["singer_type"], r["region"],
             "" if r["reply_num"] is None else r["reply_num"], "是" if r["fav"] else "",
             r["img_count"], csv_safe((r.get("content") or "")[:500]),
+            csv_safe((r.get("lz_replies") or "")[:500]),
         ])
     return Response(
         buf.getvalue(), mimetype="text/csv; charset=utf-8",

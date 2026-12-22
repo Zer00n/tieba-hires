@@ -27,14 +27,17 @@ CREATE TABLE IF NOT EXISTS posts (
     llm_region      TEXT,                  -- 大模型给出的地区，重新分类时用来兜底
     llm_tried_at    TEXT,                  -- 大模型处理过的时间，避免重复发送
     reply_num       INTEGER,               -- 回复数，每次抓取列表时更新
-    last_time       INTEGER                -- 最后回复时间(Unix秒)，每次抓取列表时更新
+    last_time       INTEGER,               -- 最后回复时间(Unix秒)，每次抓取列表时更新
+    thumb           TEXT,                  -- 首图的小图链接，用作列表封面
+    lz_replies      TEXT,                  -- 楼主在后续楼层的回复（前 30 楼内）
+    llm_artist      TEXT                   -- 大模型识别的艺人名；空串表示识别过但没有结果
 );
 CREATE INDEX IF NOT EXISTS idx_posts_time ON posts(post_time DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_type  ON posts(singer_type, region);
 """
 
 # 结构版本号，存在 PRAGMA user_version 里。V1.0 的库为 0。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # 老库补列：已存在则跳过
 NEW_COLUMNS = [
@@ -45,6 +48,9 @@ NEW_COLUMNS = [
     ("llm_tried_at", "TEXT"),
     ("reply_num", "INTEGER"),
     ("last_time", "INTEGER"),
+    ("thumb", "TEXT"),
+    ("lz_replies", "TEXT"),
+    ("llm_artist", "TEXT"),
 ]
 
 

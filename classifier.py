@@ -38,6 +38,8 @@ def load_dict(path: str = DICT_PATH) -> dict:
     """加载歌手词典，支持两种格式：
     1. 扁平: {"周杰伦": {"gender": ..., "region": ...}}
     2. 分组: {"港澳台": {"周杰伦": {...}, ...}}（本仓库默认，按地区分组便于维护）
+
+    分组里的值也可以是字符串，表示别名: {"别名": {"周傑倫": "周杰伦"}}。
     """
     global _dict_cache
     if _dict_cache is None:
@@ -46,7 +48,7 @@ def load_dict(path: str = DICT_PATH) -> dict:
                 raw = json.load(f)
         except FileNotFoundError:
             raw = {}
-        flat = {}
+        flat, aliases = {}, {}
         for key, value in raw.items():
             if key.startswith("_") or not isinstance(value, dict):
                 continue
@@ -56,6 +58,11 @@ def load_dict(path: str = DICT_PATH) -> dict:
                 for name, attrs in value.items():  # 分组格式，展平
                     if isinstance(attrs, dict):
                         flat[name] = attrs
+                    elif isinstance(attrs, str):
+                        aliases[name] = attrs
+        for alias, name in aliases.items():
+            if name in flat:  # 指向不存在的艺人时忽略
+                flat[alias] = {**flat[name], "name": name}
         _dict_cache = flat
     return _dict_cache
 
@@ -72,6 +79,14 @@ def _match_keyword(title: str, rules) -> Optional[str]:
         if re.search(pattern, title, re.IGNORECASE):
             return label
     return None
+
+
+def canonical_name(name: str) -> str:
+    """把艺人名统一成词典里的写法（忽略大小写，识别别名）；词典里没有则原样返回。"""
+    for key, attrs in load_dict().items():
+        if key.lower() == name.lower():
+            return attrs.get("name", key)
+    return name
 
 
 def _name_in_title(name: str, title: str) -> bool:
@@ -103,7 +118,7 @@ def classify(title: str) -> dict:
         attrs = load_dict()[best]
         singer_type = attrs.get("gender", "未知")
         region = attrs.get("region", "未知")
-        matched = best
+        matched = attrs.get("name", best)  # 命中别名时记录规范名
 
     # 2) 关键词兜底（词典没命中，或词典只给出了一部分）
     if singer_type == "未知":

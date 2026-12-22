@@ -17,15 +17,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import aiohttp  # noqa: E402
 import aiotieba  # noqa: E402
 from aiotieba.api.get_posts._classdef import Contents_p, Post, Posts  # noqa: E402
-from aiotieba.api.get_threads._classdef import Page_t, Thread, Threads  # noqa: E402
+from aiotieba.api.get_threads._classdef import Contents_t, FragImage_t, Page_t, Thread, Threads  # noqa: E402,E501
 from aiotieba.exception import TiebaServerError  # noqa: E402
 
 import app  # noqa: E402
 import crawler  # noqa: E402
 import db  # noqa: E402
 import mistral_classify as llm  # noqa: E402
-from classifier import classify  # noqa: E402
-from search import pinyin_key, run_search  # noqa: E402
+from classifier import canonical_name, classify, load_dict  # noqa: E402
+from search import enrich, get_stats, pinyin_key, run_search  # noqa: E402
 
 DAY = 86400
 JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 64
@@ -90,16 +90,24 @@ def failed(cls, err):
     return obj
 
 
-def ok_posts(text="正文"):
-    post = Post(contents=Contents_p(), floor=1)
-    post.contents.__dict__["text"] = text
-    return Posts([post])
+def fill(contents, text, *names):
+    contents.__dict__["text"] = text
+    contents.imgs = [FragImage_t(src=f"http://b.baidu.com/s/{n}.jpg", big_src="",
+                                 origin_src=f"http://b.baidu.com/o/{n}.jpg") for n in names]
+    return contents
+
+
+def ok_posts(text="正文", *names, replies=()):
+    posts = [Post(contents=fill(Contents_p(), text, *names), floor=1, is_thread_author=True)]
+    for floor, is_lz, reply in replies:
+        posts.append(Post(contents=fill(Contents_p(), reply), floor=floor, is_thread_author=is_lz))
+    return Posts(posts)
 
 
 class CrawlerTest(Base):
     def crawl(self, threads=None, posts=None, **kw):
         args = dict(kw="hires", months=6, rn=100, max_pages=5, limit=2000,
-                    sleep_min=0, sleep_max=0, retry_failed=False, check=False)
+                    sleep_min=0, sleep_max=0, retry_failed=False, check=False, fast=False, refresh=0)
         args.update(kw)
         attrs = {}
         if threads:
@@ -196,6 +204,46 @@ class CrawlerTest(Base):
         row = self.row(1)
         self.assertEqual((row["reply_num"], row["last_time"], row["fav"], row["content"]),
                          (7, now, 1, "x"))
+
+    @staticmethod
+    def one_thread(text, *names):
+        now = int(time.time())
+        return lambda pn: Threads([Thread(
+            title="周杰伦", tid=1, pid=1, create_time=now - DAY, reply_num=1, last_time=now,
+            contents=fill(Contents_t(), text, *names))], Page_t(has_more=False))
+
+    def test_list_content_searchable_before_detail(self):
+        out = self.crawl(self.one_thread("列表正文", "a", "b"), fast=True)
+        row = self.row(1)
+        self.assertEqual((row["has_detail"], row["content"], row["thumb"]),
+                         (0, "列表正文", "http://b.baidu.com/s/a.jpg"))
+        self.assertEqual(run_search({"q": "列表正文"})[1], 1)
+        self.assertIn("--fast", out)
+        # 之后完整抓取：详情覆盖列表内容，并给出一致率
+        out = self.crawl(self.one_thread("列表正文", "a", "b"),
+                         lambda tid: ok_posts("列表正文 完整版", "a", "b"))
+        self.assertEqual((self.row(1)["has_detail"], self.row(1)["content"]),
+                         (1, "列表正文 完整版"))
+        self.assertIn("正文一致 0/1，图片数一致 1/1", out)
+        # 再抓一次列表，不能用列表内容覆盖完整正文
+        self.crawl(self.one_thread("列表正文", "a"))
+        self.assertEqual(self.row(1)["content"], "列表正文 完整版")
+        self.assertIn("/o/b.jpg", self.row(1)["images"])
+
+    def test_lz_replies_saved_and_searchable(self):
+        self.crawl(self.one_thread("正文"), lambda tid: ok_posts("正文", replies=[
+            (2, True, "补充曲目表"), (3, False, "路人留言"), (4, True, ""), (5, True, "已更新")]))
+        self.assertEqual(self.row(1)["lz_replies"], "【2 楼】补充曲目表\n\n【5 楼】已更新")
+        self.assertEqual((run_search({"q": "曲目"})[1], run_search({"q": "路人"})[1]), (1, 0))
+        calls = []
+
+        def again(tid):
+            calls.append(tid)
+            return ok_posts("改过的正文")
+        self.crawl(posts=again)
+        self.assertEqual(calls, [])
+        self.crawl(posts=again, refresh=7)
+        self.assertEqual((calls, self.row(1)["content"]), ([1], "改过的正文"))
 
     def test_check_reports_difference_without_writing(self):
         now = int(time.time())
@@ -302,7 +350,36 @@ class SortTest(Base):
                          ["she", "gidle", "zengyike", "pushu", ""])
 
 
+class ArtistTest(Base):
+    def test_filter_and_ranking(self):
+        self.add(1, "a", matched_name="周杰伦", llm_artist="别人", thumb="t", images='["o"]')
+        self.add(2, "b", llm_artist="周杰伦")
+        self.add(3, "c", llm_artist="")
+        self.add(4, "d", matched_name="Adele")
+        rows, total = run_search({"artist": "周杰伦", "sort": "old"})
+        self.assertEqual((total, [r["artist"] for r in enrich(rows)]), (2, ["周杰伦"] * 2))
+        first = enrich(rows)[0]
+        self.assertEqual((first["thumb"], first["first_img"]), ("t", "o"))
+        self.assertEqual(get_stats()["top_artists"], [["周杰伦", 2], ["Adele", 1]])
+        self.assertEqual(run_search({"sort": "artist"})[0][-1]["tid"], 3)
+
+
 class ClassifierTest(unittest.TestCase):
+    def test_dictionary(self):
+        words = load_dict()
+        for name, attrs in words.items():
+            self.assertIn(attrs["gender"], llm.SINGER_TYPES, name)
+            self.assertIn(attrs["region"], llm.REGIONS, name)
+            self.assertIn(attrs.get("name", name), words, name)
+
+    def test_alias(self):
+        got = classify("鄧紫棋 啟示錄")
+        self.assertEqual((got["matched"], got["singer_type"], got["region"]),
+                         ("邓紫棋", "女歌手", "港澳台"))
+        self.assertEqual(classify("Lisa Ono 小野麗莎")["matched"], "小野丽莎")  # 不再误判成 LiSA
+        self.assertEqual([canonical_name(n) for n in ("taylor swift", "霉霉", "没收录的人")],
+                         ["Taylor Swift", "Taylor Swift", "没收录的人"])
+
     def test_english_names_need_boundary(self):
         for title in ("Premium Masters", "Shadow 原声", "Steam 原声", "Bandcamp 淘碟"):
             self.assertEqual(classify(title)["singer_type"], "未知", title)
@@ -403,6 +480,23 @@ class LlmTest(Base):
         self.assertEqual((two["singer_type"], two["llm_region"]), ("女歌手", "港澳台"))
         self.assertEqual(self.run_main([])[0], 0)
         self.assertEqual(self.run_main([self.reply('{"results": []}')], "--retry")[0], 1)
+
+    def test_artist_names(self):
+        self.add(1, "七里香 无损")
+        self.add(2, "求推荐耳机")
+        self.add(3, "女声 试音碟 国语", singer_type="女歌手", region="内地")
+        text = ('{"results": [{"tid": 1, "singer_type": "女歌手", "region": "欧美", "artist": "周傑倫"},'
+                ' {"tid": 2, "singer_type": "未知", "region": "未知", "artist": "未知"},'
+                ' {"tid": 3, "artist": "不该收到"}]}')
+        self.run_main([self.reply(text)])
+        one, two, three = self.row(1), self.row(2), self.row(3)
+        # 统一成词典写法，类型和地区以词典为准
+        self.assertEqual((one["llm_artist"], one["singer_type"], one["region"]),
+                         ("周杰伦", "男歌手", "港澳台"))
+        self.assertEqual((two["llm_artist"], three["llm_artist"]), ("", None))
+        with mock.patch.object(llm, "classify_batch", return_value={}) as batch:
+            self.run_main([], "--artists")
+        self.assertEqual([r[0] for r in batch.call_args[0][1]], [3])  # 识别过的不重复发送
 
     def test_auth_error_stops_with_reason(self):
         for i in range(60):

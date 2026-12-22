@@ -5,7 +5,7 @@ const $ = (s) => document.querySelector(s);
 const grid = $("#grid"), skeletons = $("#skeletons"), empty = $("#empty");
 const pager = $("#pager"), resultInfo = $("#resultInfo"), exportBtn = $("#exportBtn");
 
-const state = { q: "", singer_type: "", region: "", period: "", fav: false, read: "", sort: "new", page: 1 };
+const state = { q: "", artist: "", singer_type: "", region: "", period: "", fav: false, read: "", sort: "new", page: 1 };
 const TYPE_CHIPS  = ["", "男歌手", "女歌手", "组合", "未知"];
 const REGION_CHIPS = ["", "内地", "港澳台", "日韩", "欧美", "其他", "未知"];
 const PERIOD_CHIPS = [["", "全部"], ["7", "7天"], ["30", "30天"], ["90", "90天"], ["180", "180天"]];
@@ -80,6 +80,28 @@ unreadToggle.addEventListener("click", () => {
   load();
 });
 
+/* 按艺人筛选：点卡片、详情或排行里的艺人名都会触发 */
+const artistClear = $("#artistClear"), stArtists = $("#stArtists");
+function setArtist(name) {
+  state.artist = name;
+  state.page = 1;
+  artistClear.hidden = !name;
+  artistClear.textContent = name ? `艺人：${name} ✕` : "";
+  paintArtists();
+  load();
+}
+function paintArtists() {
+  stArtists.querySelectorAll(".chip").forEach((c) =>
+    c.classList.toggle("active", c.dataset.artist === state.artist));
+}
+artistClear.addEventListener("click", () => setArtist(""));
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-artist]");
+  if (!btn) return;
+  closeDrawer();
+  setArtist(btn.dataset.artist === state.artist ? "" : btn.dataset.artist);
+});
+
 /* 排序（导出 CSV 用同样的顺序） */
 const sortSel = $("#sortSel");
 sortSel.value = state.sort;  // 浏览器刷新时可能保留上次的选项，这里对齐
@@ -126,6 +148,12 @@ async function loadStats() {
         <div class="dist-bar"><div class="dist-fill" style="width:${(n / max * 100).toFixed(1)}%"></div></div>
         <span class="dist-val">${n}</span>
       </div>`).join("");
+    const artists = s.top_artists || [];
+    $("#artistCard").hidden = !artists.length;
+    stArtists.innerHTML = artists.map(([name, n]) =>
+      `<button class="chip" data-artist="${esc(name)}">${esc(name)}<span class="n">${n}</span></button>`
+    ).join("");
+    paintArtists();
   } catch (e) { console.error("stats", e); }
 }
 
@@ -147,6 +175,25 @@ async function load() {
   }
 }
 
+const placeholder = (tid, title) => `<div class="ph" style="background:linear-gradient(135deg,
+  hsl(${hueOf(tid)} 60% 42%), hsl(${(hueOf(tid) + 60) % 360} 60% 30%))">
+  ${esc((title || "?").trim().charAt(0))}</div>`;
+const artistBadge = (name) => name
+  ? `<button class="badge" data-artist="${esc(name)}" title="只看 ${esc(name)}">${esc(name)}</button>` : "";
+
+/* 封面加载失败：小图失败先换原图，原图也失败再换渐变占位 */
+grid.addEventListener("error", (e) => {
+  const img = e.target;
+  if (img.tagName !== "IMG") return;
+  if (img.dataset.full) {
+    img.src = img.dataset.full;
+    delete img.dataset.full;
+  } else {
+    const card = img.closest(".card");
+    img.outerHTML = placeholder(card.dataset.tid, card.querySelector(".card-title").textContent);
+  }
+}, true);
+
 function render(data) {
   resultInfo.textContent =
     `共 ${data.total} 条结果 · 第 ${data.page} / ${Math.max(data.pages, 1)} 页`;
@@ -157,15 +204,15 @@ function render(data) {
       <button class="fav-star${r.fav ? " on" : ""}" data-fav="${r.tid}"
         title="收藏">★</button>
       <div class="cover">
-        ${r.first_img
-          ? `<img loading="lazy" src="/img?src=${encodeURIComponent(r.first_img)}" alt="">`
-          : `<div class="ph" style="background:linear-gradient(135deg,
-             hsl(${hueOf(r.tid)} 60% 42%), hsl(${(hueOf(r.tid) + 60) % 360} 60% 30%))">
-             ${esc((r.title || "?").trim().charAt(0))}</div>`}
+        ${r.thumb
+          ? `<img loading="lazy" src="/img?src=${encodeURIComponent(r.thumb)}" alt=""
+             ${r.first_img && r.first_img !== r.thumb
+               ? `data-full="/img?src=${encodeURIComponent(r.first_img)}"` : ""}>`
+          : placeholder(r.tid, r.title)}
         <div class="badges">
           <span class="badge ${BADGE_CLASS[r.singer_type] || "t-n"}">${esc(r.singer_type)}</span>
           <span class="badge">${esc(r.region)}</span>
-          ${r.matched_name ? `<span class="badge">${esc(r.matched_name)}</span>` : ""}
+          ${artistBadge(r.artist)}
         </div>
         ${r.is_read ? `<span class="read-flag">✓ 已读</span>` : ""}
       </div>
@@ -268,11 +315,15 @@ async function openDrawer(tid) {
       <div class="meta">
         <span class="badge ${BADGE_CLASS[r.singer_type] || "t-n"}">${esc(r.singer_type)}</span>
         <span class="badge">${esc(r.region)}</span>
-        ${r.matched_name ? `<span class="badge">🎤 ${esc(r.matched_name)}</span>` : ""}
+        ${artistBadge(r.artist)}
       </div>
       <div class="meta-line">${esc(r.author || "匿名")} · ${esc(r.time_str)} ·
         ${r.img_count} 张图片</div>
       <div class="content">${esc(r.content) || "（无正文）"}</div>
+      ${r.has_detail ? "" : `<div class="section-title">以上来自帖子列表，${
+        r.detail_fails >= 3 ? "原帖可能已被删除" : "完整内容将在下次抓取时补全"}</div>`}
+      ${r.lz_replies ? `<div class="section-title">楼主后续回复（前 30 楼内）</div>
+        <div class="content">${esc(r.lz_replies)}</div>` : ""}
       ${r.images.length ? `<div class="gallery">` + r.images.map((src) =>
         `<img loading="lazy" src="/img?src=${encodeURIComponent(src)}" alt="">`).join("")
         + `</div>` : ""}
@@ -299,7 +350,7 @@ async function openDrawer(tid) {
 }
 grid.addEventListener("click", (e) => {
   const card = e.target.closest(".card");
-  if (e.target.closest(".fav-star")) return;
+  if (e.target.closest(".fav-star, [data-artist]")) return;
   if (e.target.closest("a")) {          // 直接点标题跳原帖也算打开过
     if (card) markRead(card.dataset.tid);
     return;

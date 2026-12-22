@@ -164,6 +164,9 @@ body {
 .stat-card { padding: 18px 20px; transition: transform .25s var(--ease); }
 .stat-card:hover { transform: translateY(-3px); }
 .stat-card.wide { grid-column: span 2; }
+.stat-card.artists { grid-column: span 3; }
+.stat-card.artists:hover { transform: none; }
+.chip .n { opacity: .6; margin-left: 4px; font-variant-numeric: tabular-nums; }
 .stat-num { font-size: 30px; font-weight: 800; letter-spacing: -.5px; }
 .stat-num.accent { background: var(--accent-grad); -webkit-background-clip: text;
   background-clip: text; color: transparent; }
@@ -180,6 +183,7 @@ body {
 /* ============ 工具条 ============ */
 .toolbar { display: flex; align-items: center; justify-content: space-between;
   flex-wrap: wrap; gap: 10px; margin: 22px 2px 14px; color: var(--sub); font-size: 13.5px; }
+.toolbar-info { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .toolbar-actions { display: flex; align-items: center; gap: 10px; }
 .ghost-btn {
   color: var(--text); text-decoration: none; font-size: 13px;
@@ -230,6 +234,8 @@ body {
 .badge.t-f { background: rgba(244,63,94,.72); }
 .badge.t-g { background: rgba(124,92,255,.8); }
 .badge.t-n { background: rgba(120,128,144,.7); }
+button.badge { font-family: inherit; line-height: inherit; cursor: pointer; }
+button.badge:hover { border-color: var(--accent-2); }
 .card .fav-star {
   position: absolute; right: 10px; top: 10px; z-index: 2;
   width: 34px; height: 34px; border-radius: 50%; border: none; cursor: pointer;
@@ -344,6 +350,7 @@ body {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius-sm); padding: 16px;
 }
+.drawer .section-title { margin: 18px 0 8px; font-size: 13px; color: var(--sub); }
 .drawer .gallery { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
 .drawer .gallery img {
   width: 100%; border-radius: var(--radius-sm); display: block;
@@ -370,6 +377,9 @@ body {
 .foot a { color: var(--accent-2); text-decoration: none; }
 
 /* ============ 响应式 ============ */
+@media (max-width: 860px) {
+  .stat-card.artists { grid-column: 1 / -1; }
+}
 @media (max-width: 640px) {
   .stat-card.wide { grid-column: span 1; }
   .fav-toggle { margin-left: 0; }
