@@ -1,4 +1,4 @@
-# hires 吧帖子采集与本地检索工具 V1.1
+# hires 吧帖子采集与本地检索工具 V1.2
 
 抓取百度贴吧 hires 吧**最近 6 个月**的帖子（按发布时间/最新排序），存入本地 SQLite 数据库，
 并通过一个现代化 Web 界面检索：即时搜索、多维筛选、收藏管理、一键跳转原帖。
@@ -6,17 +6,18 @@
 ## 快速下载
 
 不想装 Git？直接到 [Releases](https://github.com/Zer00n/tieba-hires/releases/latest)
-下载 `tieba-hires-V1.1.zip`，解压后**双击 `run.bat`** 即可（首次运行自动装依赖）。
+下载 `tieba-hires-V1.2.zip`，解压后**双击 `run.bat`** 即可（首次运行自动装依赖）。
 发布包只含代码与配置模板，不含数据库、图片缓存，也不含任何大模型密钥。
 
-### 从 V1.0 升级
+### 从旧版升级
 
 1. 关闭旧版的抓取和 Web 服务窗口
-2. 把旧目录里的 `hires.db`、`images/`、`llm_config.txt`（如有）**复制**到新目录，旧目录留作备份
+2. 把旧目录里所有以 `hires.db` 开头的文件、`images/`、`llm_config.txt`（如有）**复制**到新目录，
+   旧目录留作备份（`hires.db-wal` 里可能有最近的数据，不要漏掉）
 3. 双击新目录的 `run.bat`，数据库会自动升级，收藏和已读都会保留
-4. 在新目录打开命令行，依次运行一次：
-   - `python crawler.py --retry-failed`：补抓 V1.0 在断网或被风控时误存成空正文的帖子
-   - `python crawler.py --reclassify`：修正 V1.0 的分类误判
+4. 在菜单里选一次 `[6]`，让扩充后的歌手词典对旧帖子生效
+5. 仅从 V1.0 升级时需要：在新目录打开命令行，运行一次 `python crawler.py --retry-failed`，
+   补抓 V1.0 在断网或被风控时误存成空正文的帖子
 
 ## 功能
 
