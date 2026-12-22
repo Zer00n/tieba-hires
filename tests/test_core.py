@@ -1,0 +1,353 @@
+# -*- coding: utf-8 -*-
+"""回归测试，不访问外网。在项目根目录运行: python -m unittest discover tests"""
+import argparse
+import asyncio
+import contextlib
+import io
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import aiohttp  # noqa: E402
+import aiotieba  # noqa: E402
+from aiotieba.api.get_posts._classdef import Contents_p, Post, Posts  # noqa: E402
+from aiotieba.api.get_threads._classdef import Page_t, Thread, Threads  # noqa: E402
+from aiotieba.exception import TiebaServerError  # noqa: E402
+
+import app  # noqa: E402
+import crawler  # noqa: E402
+import db  # noqa: E402
+import mistral_classify as llm  # noqa: E402
+from classifier import classify  # noqa: E402
+from search import run_search  # noqa: E402
+
+DAY = 86400
+JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 64
+
+# V1.0 的建库语句（节选），用来验证老库升级
+V1_SCHEMA = """
+CREATE TABLE posts (tid INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL,
+  author TEXT, post_time INTEGER, content TEXT, images TEXT, singer_type TEXT DEFAULT '未知',
+  region TEXT DEFAULT '未知', matched_name TEXT, fav INTEGER DEFAULT 0,
+  is_read INTEGER DEFAULT 0, has_detail INTEGER DEFAULT 0, crawled_at TEXT);
+CREATE VIRTUAL TABLE posts_fts USING fts5(title, content, content='posts', content_rowid='tid');
+CREATE TRIGGER posts_fts_ai AFTER INSERT ON posts BEGIN
+  INSERT INTO posts_fts(rowid, title, content) VALUES (new.tid, new.title, new.content); END;
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(db, "DB_PATH", os.path.join(self.tmp.name, "t.db"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def add(self, tid, title, **kw):
+        row = {"tid": tid, "title": title, "url": "u", "post_time": int(time.time()), **kw}
+        con = db.get_db()
+        con.execute(f"INSERT INTO posts({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                    list(row.values()))
+        con.commit()
+        con.close()
+
+    def row(self, tid):
+        con = db.get_db()
+        try:
+            return dict(con.execute("SELECT * FROM posts WHERE tid=?", (tid,)).fetchone())
+        finally:
+            con.close()
+
+
+class FakeClient:
+    """假的贴吧客户端。threads / posts 为返回值，或接收参数的函数。"""
+    threads = staticmethod(lambda pn: Threads([], Page_t()))
+    posts = staticmethod(lambda tid: Posts())
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def get_threads(self, kw, pn, rn, sort):
+        return self.threads(pn)
+
+    async def get_posts(self, tid, rn):
+        return self.posts(tid)
+
+
+def failed(cls, err):
+    obj = cls()
+    obj.err = err
+    return obj
+
+
+def ok_posts(text="正文"):
+    post = Post(contents=Contents_p(), floor=1)
+    post.contents.__dict__["text"] = text
+    return Posts([post])
+
+
+class CrawlerTest(Base):
+    def crawl(self, threads=None, posts=None, **kw):
+        args = dict(kw="hires", months=6, rn=100, max_pages=5, limit=2000,
+                    sleep_min=0, sleep_max=0, retry_failed=False)
+        args.update(kw)
+        attrs = {}
+        if threads:
+            attrs["threads"] = staticmethod(threads)
+        if posts:
+            attrs["posts"] = staticmethod(posts)
+        client = type("C", (FakeClient,), attrs)
+        out = io.StringIO()
+        with mock.patch.object(aiotieba, "Client", client), contextlib.redirect_stdout(out):
+            asyncio.run(crawler.crawl(argparse.Namespace(**args)))
+        return out.getvalue()
+
+    def test_network_error_is_not_success(self):
+        self.add(1, "a")
+        err = aiohttp.ClientError("断网")
+        for _ in range(4):
+            out = self.crawl(lambda pn: failed(Threads, err), lambda tid: failed(Posts, err))
+        self.assertIn("帖子列表没有抓完", out)
+        self.assertIn("成功 0，失败 1", out)
+        self.assertEqual((self.row(1)["has_detail"], self.row(1)["detail_fails"]), (0, 0))
+        self.crawl(posts=lambda tid: ok_posts())
+        self.assertEqual((self.row(1)["has_detail"], self.row(1)["content"]), (1, "正文"))
+
+    def test_deleted_post_skipped_after_limit(self):
+        self.add(1, "a")
+        calls = []
+
+        def deleted(tid):
+            calls.append(tid)
+            return failed(Posts, TiebaServerError(4, "已删除"))
+        for _ in range(crawler.MAX_DETAIL_FAILS + 2):
+            self.crawl(posts=deleted)
+        self.assertEqual(len(calls), crawler.MAX_DETAIL_FAILS)
+        self.crawl(posts=lambda tid: ok_posts(), retry_failed=True)
+        self.assertEqual(self.row(1)["has_detail"], 1)
+
+    def test_stops_after_consecutive_failures(self):
+        for i in range(30):
+            self.add(i + 1, "a")
+        calls = []
+
+        def down(tid):
+            calls.append(tid)
+            return failed(Posts, aiohttp.ClientError("断网"))
+        self.crawl(posts=down)
+        self.assertEqual(len(calls), crawler.MAX_CONSECUTIVE_FAILS)
+
+    def test_retry_failed_only_resets_empty(self):
+        self.add(1, "空", has_detail=1, content="", images="[]")
+        self.add(2, "有正文", has_detail=1, content="x", images="[]")
+        self.add(3, "只有图", has_detail=1, content="", images='["u"]')
+        con = db.get_db()
+        self.assertEqual(crawler.reset_failed(con), 1)
+        con.close()
+        self.assertEqual([self.row(i)["has_detail"] for i in (1, 2, 3)], [0, 1, 1])
+
+    def test_old_pinned_thread_does_not_stop_crawl(self):
+        now = int(time.time())
+
+        def threads(pn):
+            return Threads([
+                Thread(title="吧规", tid=1, pid=1, is_top=True, create_time=now - 900 * DAY),
+                Thread(title="新帖", tid=2, pid=2, create_time=now - DAY),
+                Thread(title="旧帖", tid=3, pid=3, create_time=now - 400 * DAY),
+                Thread(title="更旧", tid=4, pid=4, create_time=now - 401 * DAY),
+            ], Page_t(has_more=True))
+        self.crawl(threads, lambda tid: ok_posts())
+        con = db.get_db()
+        self.assertEqual([r[0] for r in con.execute("SELECT tid FROM posts")], [2])
+        con.close()
+
+    def test_each_post_committed(self):
+        """抓取途中网页要能写库：每条提交后不应持有写锁。"""
+        for i in range(3):
+            self.add(i + 1, "a", post_time=int(time.time()) - i)
+        seen = []
+
+        def posts(tid):
+            other = sqlite3.connect(db.DB_PATH, timeout=0)
+            other.execute("UPDATE posts SET fav = 1 WHERE tid = ?", (tid,))
+            other.commit()
+            seen.append(other.execute("SELECT SUM(has_detail) FROM posts").fetchone()[0])
+            other.close()
+            return ok_posts()
+        self.crawl(posts=posts)
+        self.assertEqual(seen, [0, 1, 2])
+
+    def test_reclassify_keeps_llm_result(self):
+        self.add(1, "蔡琴 渡口", singer_type="女歌手", region="港澳台",
+                 llm_singer_type="女歌手", llm_region="港澳台")
+        self.add(2, "Premium 合集", singer_type="女歌手", region="日韩", matched_name="IU")
+        self.add(3, "周杰伦七里香")
+        with contextlib.redirect_stdout(io.StringIO()):
+            crawler.reclassify()
+        got = [(self.row(i)["singer_type"], self.row(i)["region"]) for i in (1, 2, 3)]
+        self.assertEqual(got, [("女歌手", "港澳台"), ("未知", "未知"), ("男歌手", "港澳台")])
+
+
+class MigrationTest(Base):
+    def test_upgrade_from_v1(self):
+        con = sqlite3.connect(db.DB_PATH)
+        con.executescript(V1_SCHEMA)
+        con.execute("INSERT INTO posts(tid,title,url,singer_type,region,fav,is_read)"
+                    " VALUES(1,'蔡琴 渡口','u','女歌手','港澳台',1,1)")
+        con.execute("INSERT INTO posts(tid,title,url,singer_type,region,matched_name)"
+                    " VALUES(2,'周杰伦','u','男歌手','港澳台','周杰伦')")
+        con.commit()
+        con.close()
+        for _ in range(2):  # 重复打开不应重复升级
+            db.get_db().close()
+        one, two = self.row(1), self.row(2)
+        self.assertEqual((one["fav"], one["is_read"], one["llm_singer_type"], one["llm_region"]),
+                         (1, 1, "女歌手", "港澳台"))
+        self.assertIsNone(two["llm_region"])
+        con = db.get_db()
+        left = con.execute("SELECT COUNT(*) FROM sqlite_master"
+                           " WHERE name LIKE 'posts_fts%'").fetchone()[0]
+        con.close()
+        self.assertEqual(left, 0)
+        self.add(3, "升级后可写入")
+
+
+class SearchTest(Base):
+    def test_chinese_substring_and_wildcards(self):
+        self.add(1, "求王菲的寓言无损", content="链接在二楼")
+        self.add(2, "周杰伦七里香FLAC 100%无损")
+        for q, want in [("王菲", 1), ("七里香", 1), ("flac", 1), ("二楼", 1), ("无损", 2),
+                        ("王菲 二楼", 1), ("王菲 七里香", 0), ("0%", 1), ("_", 0), ("", 2)]:
+            self.assertEqual(run_search({"q": q})[1], want, q)
+
+
+class ClassifierTest(unittest.TestCase):
+    def test_english_names_need_boundary(self):
+        for title in ("Premium Masters", "Shadow 原声", "Steam 原声", "Bandcamp 淘碟"):
+            self.assertEqual(classify(title)["singer_type"], "未知", title)
+        for title, name in [("IU新专辑", "IU"), ("【Ado】狂言", "Ado"), ("S.H.E精选", "S.H.E"),
+                            ("(G)I-DLE 全集", "(G)I-DLE")]:
+            self.assertEqual(classify(title)["matched"], name)
+        self.assertEqual(classify("Rock Band 合集")["singer_type"], "组合")
+
+
+class FakeResp:
+    def __init__(self, status=200, body=b"", headers=None, data=None):
+        self.status_code, self.body, self.data = status, body, data
+        self.headers = headers or {}
+        self.ok, self.text = status < 400, str(data)
+        self.is_redirect = "Location" in self.headers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise app.requests.HTTPError(str(self.status_code))
+
+    def iter_content(self, size):
+        yield self.body
+
+    def json(self):
+        return self.data
+
+
+class WebTest(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(app, "IMG_CACHE", self.tmp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = app.app.test_client()
+
+    def img(self, src, *responses):
+        with mock.patch.object(app.requests, "get", side_effect=responses) as get:
+            resp = self.client.get("/img", query_string={"src": src})
+            resp.get_data()
+            resp.close()
+        return resp, get.call_count
+
+    def test_image_proxy_rejects_other_hosts(self):
+        for src in ("http://127.0.0.1:8099/x.html", "http://192.168.1.1/", "file:///etc/passwd",
+                    "http://evil.com/a.baidu.com/x.jpg", "http://evilbaidu.com/x.jpg",
+                    "http://evil.com\\@imgsrc.baidu.com/x.jpg", "http://a@imgsrc.baidu.com/x.jpg",
+                    "http://imgsrc.baidu.com:8080/x.jpg", "http://imgsrc.baidu.com\n.evil.com/x"):
+            resp, calls = self.img(src)
+            self.assertEqual((resp.status_code, calls), (400, 0), src)
+
+    def test_image_proxy_checks_redirect_and_content(self):
+        src = "http://tiebapic.baidu.com/forum/pic/item/a.html"
+        bad = FakeResp(302, headers={"Location": "http://192.168.1.1/admin"})
+        self.assertEqual(self.img(src, bad)[0].status_code, 502)
+        self.assertEqual(self.img(src, FakeResp(body=b"<script>1</script>"))[0].status_code, 502)
+        hop = FakeResp(302, headers={"Location": "https://imgsrc.baidu.com/b.jpg"})
+        resp, calls = self.img(src, hop, FakeResp(body=JPEG))
+        self.assertEqual((resp.status_code, resp.mimetype, calls), (200, "image/jpeg", 2))
+        self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(self.img(src)[1], 0)  # 第二次走缓存
+        self.assertEqual([f for f in os.listdir(self.tmp.name) if f.endswith(".tmp")], [])
+
+    def test_csv_formula_escaped(self):
+        self.add(1, '=HYPERLINK("http://evil/")', content="+1")
+        text = self.client.get("/export").get_data(as_text=True)
+        self.assertIn("\"'=HYPERLINK", text)
+        self.assertIn("'+1", text)
+
+
+class LlmTest(Base):
+    def run_main(self, responses, *argv):
+        out = io.StringIO()
+        with mock.patch.object(llm.requests, "post", side_effect=responses) as post, \
+                mock.patch.object(llm, "API_KEY", "k"), \
+                mock.patch.object(llm.time, "sleep"), \
+                mock.patch.object(sys, "argv", ["x", *argv]), contextlib.redirect_stdout(out):
+            llm.main()
+        return post.call_count, out.getvalue()
+
+    @staticmethod
+    def reply(text):
+        return FakeResp(data={"choices": [{"message": {"content": text}}]})
+
+    def test_unknown_not_resent(self):
+        self.add(1, "求推荐耳机")
+        self.add(2, "蔡琴 渡口")
+        text = ('{"results": ["oops", {"tid": 1, "singer_type": "未知", "region": "未知"},'
+                ' {"tid": "2", "singer_type": "女歌手", "region": "港澳台"},'
+                ' {"tid": 99, "singer_type": "组合", "region": "欧美"}]}')
+        self.assertEqual(self.run_main([self.reply(text)])[0], 1)
+        two = self.row(2)
+        self.assertEqual((two["singer_type"], two["llm_region"]), ("女歌手", "港澳台"))
+        self.assertEqual(self.run_main([])[0], 0)
+        self.assertEqual(self.run_main([self.reply('{"results": []}')], "--retry")[0], 1)
+
+    def test_auth_error_stops_with_reason(self):
+        for i in range(60):
+            self.add(i + 1, "求推荐耳机")
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main([FakeResp(401, data="invalid api key")])
+        self.assertIn("invalid api key", str(cm.exception))
+
+    def test_rate_limit_retried_and_json_mode_fallback(self):
+        self.add(1, "蔡琴 渡口")
+        good = self.reply('{"results": [{"tid": 1, "singer_type": "女歌手", "region": "港澳台"}]}')
+        calls, _ = self.run_main([
+            FakeResp(429, headers={"Retry-After": "1"}),
+            FakeResp(400, data="response_format not supported"), good])
+        self.assertEqual((calls, self.row(1)["region"]), (3, "港澳台"))
+
+
+if __name__ == "__main__":
+    unittest.main()

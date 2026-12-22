@@ -13,7 +13,8 @@
 
 ### 采集（crawler.py）
 - 按发布时间（"最新"）排序抓取帖子列表，自动停在 N 个月前，支持中断续抓
-- 抓取每个帖子首楼正文与图片（原图链接）
+- 抓取每个帖子首楼正文与图片（原图链接），逐条入库；失败的帖子下次自动重试，
+  非网络原因失败 3 次（多半已被删除）后跳过
 - 标题自动分类：
   - 歌手类型：男歌手 / 女歌手 / 组合
   - 地区：内地 / 港澳台 / 日韩 / 欧美 / 其他
@@ -21,7 +22,7 @@
 
 ### Web 界面（app.py，2026 现代风格）
 - **暗色主题默认**，一键切换亮色（右上角 🌙，快捷键 T），偏好本地记忆
-- **即时搜索**：输入 300ms 防抖自动搜索，FTS5 全文索引搜标题+正文，多词 AND
+- **即时搜索**：输入 300ms 防抖自动搜索，匹配标题+正文中的任意片段，多词 AND
 - **筛选 chips**：歌手类型 / 地区 / 时间段 / 只看收藏，组合使用
 - **统计仪表盘**：帖子总数、收藏数、含图数、待分类数、地区分布条形图
 - **卡片流**：封面图（无图自动生成渐变封面）、彩色分类徽章、两行摘要、悬浮微动效
@@ -31,12 +32,12 @@
   `✓ 已读` 角标、卡片整体褪色（悬浮恢复）；「✓ 只看未读」可用来清未读，统计卡显示已读数
   已读状态存在数据库 `posts.is_read`，刷新、换浏览器都保留
 - **导出 CSV**：按当前筛选条件导出，Excel 直接打开
-- 图片经本地代理绕过贴吧防盗链，缓存到 `images/`
+- 图片经本地代理绕过贴吧防盗链，缓存到 `images/`（只代理百度图床的图片）
 - 键盘快捷键：`/` 聚焦搜索，`Esc` 关闭抽屉，`T` 切换主题
 
 ## 环境要求
 
-- Python 3.9+（Windows 安装时勾选 "Add Python to PATH"）
+- Python 3.11 及以上（Windows 安装时勾选 "Add Python to PATH"）
 - 现代浏览器（Chrome / Edge / Firefox 均可）
 
 ```bat
@@ -66,6 +67,8 @@ python crawler.py
 
 - 默认抓取 hires 吧最近 6 个月；可改：`python crawler.py --months 3`
 - 中断后重新运行会**增量续抓**
+- 从 V1.0 升级：V1.0 断网或被风控时会把帖子误存成空正文，运行一次
+  `python crawler.py --retry-failed` 可补抓；数据库结构会在首次运行时自动升级
 - 数据保存在同目录 `hires.db`
 
 ### 2. 打开 Web 界面
@@ -94,6 +97,8 @@ set LLM_MODEL=模型ID
 python mistral_classify.py
 ```
 
+处理过的标题不会重复发送；换了模型想重跑仍为"未知"的，加 `--retry`。
+
 ### 4. （可选）扩充歌手词典后重新分类
 
 编辑 `singers.json`，然后：
@@ -102,13 +107,15 @@ python mistral_classify.py
 python crawler.py --reclassify
 ```
 
+词典和正则优先，它们判断不了的沿用大模型给出过的结果。
+
 ## 常见问题
 
 - **抓取被拦截/出现验证码**：运行太频繁或网络环境触发风控。等待几小时再试，或加
-  `--sleep-min 5 --sleep-max 10` 放慢速度；公开吧一般无需登录，如需登录可从浏览器
-  Cookie 中复制 `BDUSS`，用 `--bduss 你的BDUSS` 传入。
+  `--sleep-min 5 --sleep-max 10` 放慢速度。连续失败 10 次会自动停止。
 - **图片不显示**：确认运行 `app.py` 时本机能访问百度图床（代理路由会自动缓存）。
 - **数据库在哪**：`hires.db` 是标准 SQLite 文件，也可用 DB Browser for SQLite 直接打开。
+  备份前先停止抓取和 Web 服务，否则最新数据可能还在 `hires.db-wal` 里。
 - **想改每页卡片数**：编辑 `search.py` 里的 `PER_PAGE`（默认 24）。
 - **run.bat 菜单乱码或报"不是内部或外部命令"**：说明 run.bat 被改成了 UTF-8 编码。
   中文批处理必须保持 **GBK（ANSI）编码**，用记事本编辑时不要选"另存为 UTF-8"。
@@ -124,11 +131,12 @@ python crawler.py --reclassify
 | --- | --- |
 | `crawler.py` | 采集脚本：最新排序抓列表、抓正文图片、入库、重新分类 |
 | `app.py` | Web 服务：JSON API（含 `POST /api/read/<tid>` 标记已读）+ 静态页面 |
-| `db.py` | 数据库层：建库、FTS5 索引与触发器 |
+| `db.py` | 数据库层：建库与老库自动升级 |
 | `search.py` | 查询层：搜索、筛选、分页、统计 |
 | `classifier.py` | 标题分类器：词典 + 正则 |
 | `singers.json` | 歌手词典（可扩充） |
 | `mistral_classify.py` | 可选：大模型 API 智能补全"未知"分类（OpenAI 兼容，支持蚂蚁 DTMaaS/Mistral 等） |
+| `tests/` | 自动化测试：`python -m unittest discover tests` |
 | `static/` | 前端三件套：index.html / style.css / app.js |
 | `run.bat` | 一键启动脚本（双击运行，菜单式操作） |
 | `llm_config.example.txt` | 大模型配置模板（复制为 llm_config.txt 启用智能分类） |

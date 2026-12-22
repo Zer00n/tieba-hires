@@ -7,9 +7,9 @@ hires 吧帖子采集脚本（按发布时间/最新排序，抓取最近 N 个�
   python crawler.py --months 3             # 抓取最近 3 个月
   python crawler.py --kw hires --months 6  # 指定吧名与时间范围
   python crawler.py --reclassify           # 扩充 singers.json 后，对已入库标题重新分类
-  python crawler.py --bduss <你的BDUSS>    # 可选：登录后抓取（公开吧一般无需登录）
+  python crawler.py --retry-failed         # 重抓正文为空、或因多次报错被跳过的帖子
 
-数据存入同目录下的 hires.db (SQLite，含 FTS5 全文索引)。
+数据存入同目录下的 hires.db (SQLite)。
 依赖: pip install -r requirements.txt
 """
 import argparse
@@ -20,28 +20,69 @@ import random
 import sys
 from datetime import datetime, timedelta
 
+import aiohttp
 import aiotieba
+from aiotieba.exception import HTTPStatusError
 
 from classifier import classify, reload_dict
 from db import DB_PATH, get_db
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+MAX_DETAIL_FAILS = 3        # 同一帖子非网络原因失败几次后不再重试（多半已被删除）
+MAX_CONSECUTIVE_FAILS = 10  # 连续失败几次就停止本次抓取（多半是断网或触发风控）
+
 
 def reclassify():
-    """扩充 singers.json 后，对全部已入库标题重新跑分类器。"""
+    """扩充 singers.json 后，对全部已入库标题重新跑分类器。
+
+    词典和正则优先；它们判断不了的，沿用大模型给出过的结果，不会退回"未知"。
+    """
     reload_dict()
     db = get_db()
-    rows = db.execute("SELECT tid, title FROM posts").fetchall()
+    rows = db.execute(
+        "SELECT tid, title, llm_singer_type, llm_region FROM posts"
+    ).fetchall()
     for row in rows:
         info = classify(row["title"] or "")
+        singer_type, region = info["singer_type"], info["region"]
+        if singer_type == "未知":
+            singer_type = row["llm_singer_type"] or "未知"
+        if region == "未知":
+            region = row["llm_region"] or "未知"
         db.execute(
             "UPDATE posts SET singer_type=?, region=?, matched_name=? WHERE tid=?",
-            (info["singer_type"], info["region"], info["matched"], row["tid"]),
+            (singer_type, region, info["matched"], row["tid"]),
         )
     db.commit()
-    print(f"已重新分类 {len(rows)} 条标题（词典: singers.json）")
+    print(f"已重新分类 {len(rows)} 条标题（词典: singers.json，大模型结果已保留）")
     db.close()
+
+
+def reset_failed(db) -> int:
+    """把正文和图片都为空、或因多次报错被跳过的帖子重新放回待抓取队列。"""
+    cur = db.execute(
+        "UPDATE posts SET has_detail = 0, detail_fails = 0"
+        " WHERE (has_detail = 0 AND detail_fails > 0) OR (has_detail = 1 AND COALESCE(content, '') = ''"
+        " AND COALESCE(images, '[]') = '[]')"
+    )
+    db.commit()
+    return cur.rowcount
+
+
+def is_network_error(e) -> bool:
+    """断网、超时、HTTP 状态异常属于临时问题，不能算到帖子头上。"""
+    if hasattr(e, "exceptions"):  # aiotieba 有时返回 ExceptionGroup
+        return any(is_network_error(x) for x in e.exceptions)
+    return isinstance(e, (OSError, asyncio.TimeoutError, aiohttp.ClientError, HTTPStatusError))
+
+
+def raise_on_error(result):
+    """aiotieba 出错时不抛异常，而是返回空对象并把错误放在 .err 里，这里统一抛出。"""
+    err = getattr(result, "err", None)
+    if err is not None:
+        raise err
+    return result
 
 
 def fmt_time(ts) -> str:
@@ -63,22 +104,21 @@ async def crawl(args):
     except AttributeError:
         sort = 1
 
-    new_tids = []
-    async with aiotieba.Client() as client:
-        if args.bduss:
-            try:
-                await client.login(args.bduss)
-                print("已登录（BDUSS）")
-            except Exception as e:  # noqa: BLE001
-                print(f"登录失败（公开吧可忽略）: {e}")
+    if args.retry_failed:
+        print(f"已将 {reset_failed(db)} 条空正文或多次失败的帖子放回待抓取队列")
 
+    new_tids = []
+    list_failed = False
+    async with aiotieba.Client() as client:
         # ---------- 第一步：抓取帖子列表 ----------
         pn, stop = 1, False
         while not stop and pn <= args.max_pages:
             try:
-                threads = await client.get_threads(args.kw, pn, rn=args.rn, sort=sort)
+                threads = raise_on_error(
+                    await client.get_threads(args.kw, pn, rn=args.rn, sort=sort))
             except Exception as e:  # noqa: BLE001
                 print(f"第 {pn} 页获取失败: {e}")
+                list_failed = True
                 break
             objs = list(threads)
             if not objs:
@@ -90,6 +130,8 @@ async def crawl(args):
                 if getattr(t, "is_livepost", False):
                     continue
                 if (getattr(t, "create_time", 0) or 0) < cutoff:
+                    if getattr(t, "is_top", False):
+                        continue  # 置顶帖不按时间排，早于截止时间不代表后面没有新帖
                     stop = True  # 已按发布时间排序，遇到更早的即可停止
                     break
                 if t.tid in known or t.tid in new_tids:
@@ -120,7 +162,8 @@ async def crawl(args):
                     break
 
             db.commit()
-            oldest = min((getattr(t, "create_time", 0) or 0) for t in objs)
+            oldest = min(((getattr(t, "create_time", 0) or 0) for t in objs
+                          if not getattr(t, "is_top", False)), default=None)
             print(f"列表第 {pn} 页: 本页新增 {page_new} 条"
                   f"（累计新增 {len(new_tids)}，本页最早发帖 {fmt_time(oldest)}）")
             if stop:
@@ -135,25 +178,27 @@ async def crawl(args):
         # ---------- 第二步：抓取正文与图片 ----------
         todo = db.execute(
             "SELECT tid FROM posts WHERE has_detail = 0 AND post_time >= ?"
-            " ORDER BY post_time DESC",
-            (cutoff,),
+            " AND COALESCE(detail_fails, 0) < ? ORDER BY post_time DESC",
+            (cutoff, MAX_DETAIL_FAILS),
         ).fetchall()
         print(f"\n开始抓取正文与图片，共 {len(todo)} 条待处理")
-        ok = fail = 0
+        ok = fail = streak = 0
         for i, row in enumerate(todo, 1):
             tid = row["tid"]
             try:
-                posts = await client.get_posts(tid, rn=30)
+                posts = raise_on_error(await client.get_posts(tid, rn=30))
                 posts_list = list(posts)
+                if not posts_list:
+                    raise RuntimeError("返回内容为空")
                 first = None
                 for p in posts_list:
                     if getattr(p, "floor", None) == 1:
                         first = p
                         break
-                if first is None and posts_list:
+                if first is None:
                     first = posts_list[0]
                 text, imgs = "", []
-                contents = getattr(first, "contents", None) if first else None
+                contents = getattr(first, "contents", None)
                 if contents is not None:
                     text = (getattr(contents, "text", "") or "").strip()
                     for im in getattr(contents, "imgs", []) or []:
@@ -166,12 +211,20 @@ async def crawl(args):
                     (text, json.dumps(imgs, ensure_ascii=False), tid),
                 )
                 ok += 1
+                streak = 0
             except Exception as e:  # noqa: BLE001
                 fail += 1
+                streak += 1
                 print(f"  帖子 {tid} 抓取失败: {e}")
+                if not is_network_error(e):  # 网络问题不计入，下次照常重试
+                    db.execute("UPDATE posts SET detail_fails = COALESCE(detail_fails, 0) + 1"
+                               " WHERE tid=?", (tid,))
+            db.commit()  # 每条提交：不长时间占写锁，中断也不丢数据
             if i % 20 == 0 or i == len(todo):
-                db.commit()
                 print(f"  进度 {i}/{len(todo)}（成功 {ok}，失败 {fail}）")
+            if streak >= MAX_CONSECUTIVE_FAILS:
+                print(f"  连续失败 {streak} 次，可能断网或触发风控，停止本次抓取，稍后重跑即可续抓")
+                break
             await asyncio.sleep(random.uniform(args.sleep_min, args.sleep_max))
 
     # ---------- 汇总 ----------
@@ -180,6 +233,8 @@ async def crawl(args):
         " ORDER BY n DESC"
     ).fetchall()
     total = db.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+    if list_failed:
+        print("\n注意：帖子列表没有抓完，请稍后重新运行补齐。")
     print(f"\n完成！库内共 {total} 条帖子。分类分布：")
     for s in stats:
         print(f"  {s['singer_type']} / {s['region']}: {s['n']} 条")
@@ -196,7 +251,8 @@ def main():
     parser.add_argument("--limit", type=int, default=2000, help="单次运行最多新增帖子数")
     parser.add_argument("--sleep-min", type=float, default=2.0, help="请求最小间隔秒数")
     parser.add_argument("--sleep-max", type=float, default=4.0, help="请求最大间隔秒数")
-    parser.add_argument("--bduss", default="", help="可选：百度 BDUSS Cookie，公开吧无需")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="重抓正文为空、或因多次报错被跳过的帖子")
     parser.add_argument("--reclassify", action="store_true",
                         help="不抓取，只对已入库标题重新分类")
     args = parser.parse_args()

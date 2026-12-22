@@ -19,6 +19,9 @@ import csv
 import hashlib
 import io
 import os
+import re
+import tempfile
+from urllib.parse import urljoin
 
 import requests
 from flask import (Flask, abort, jsonify, request, Response,
@@ -30,6 +33,12 @@ from search import PER_PAGE, enrich, run_search, get_stats, parse_images
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 IMG_CACHE = os.path.join(BASE_DIR, "images")
 os.makedirs(IMG_CACHE, exist_ok=True)
+
+# 图片代理只访问百度图床，否则任意网页都能借本服务读取用户的内网地址
+IMG_HOSTS = ("baidu.com", "bdimg.com", "bdstatic.com")
+IMG_MAX_BYTES = 40 * 1024 * 1024
+IMG_MAX_REDIRECTS = 3
+IMG_EXTS = (".jpg", ".png", ".gif", ".webp", ".bmp", ".jpeg")  # .jpeg 为 V1.0 的旧缓存
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -105,26 +114,91 @@ def api_read(tid):
     return jsonify({"tid": tid, "read": bool(row[0]), "changed": cur.rowcount > 0})
 
 
+def is_allowed_image_url(url: str) -> bool:
+    """只放行百度图床。写法从严：不接受端口、账号、反斜杠，避免与 requests 的解析结果不一致。"""
+    m = re.fullmatch(r"https?://([a-z0-9.-]+)/[^\\\s]*", url, re.IGNORECASE)
+    if m is None:
+        return False
+    host = m.group(1).lower()
+    return any(host == h or host.endswith("." + h) for h in IMG_HOSTS)
+
+
+def image_ext(data: bytes):
+    """按文件头判断图片类型，不信任网址后缀和响应头；不是图片返回 None。"""
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"BM"):
+        return ".bmp"
+    return None
+
+
+def fetch_image(url: str) -> bytes:
+    """下载图片。重定向逐跳检查域名，超过大小上限即中止。"""
+    for _ in range(IMG_MAX_REDIRECTS + 1):
+        if not is_allowed_image_url(url):
+            raise ValueError("目标不是百度图床")
+        with requests.get(
+            url, headers={"Referer": "https://tieba.baidu.com/", "User-Agent": UA},
+            timeout=15, stream=True, allow_redirects=False,
+        ) as resp:
+            if resp.is_redirect:
+                url = urljoin(url, resp.headers["Location"])
+                continue
+            resp.raise_for_status()
+            data = bytearray()
+            for chunk in resp.iter_content(64 * 1024):
+                data += chunk
+                if len(data) > IMG_MAX_BYTES:
+                    raise ValueError("图片过大")
+            return bytes(data)
+    raise ValueError("重定向次数过多")
+
+
+def send_image(name: str):
+    resp = send_from_directory(IMG_CACHE, name)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
 @app.route("/img")
 def img_proxy():
     """贴吧图片有 Referer 防盗链，通过本地代理转发并缓存到 images/ 目录。"""
     src = request.args.get("src", "")
-    if not src.startswith(("http://", "https://")):
-        abort(400)
+    if not is_allowed_image_url(src):
+        abort(400, "只支持百度图床的图片地址")
     key = hashlib.md5(src.encode()).hexdigest()
-    ext = os.path.splitext(src.split("?")[0])[1][:5] or ".jpg"
-    cache = os.path.join(IMG_CACHE, key + ext)
-    if not os.path.exists(cache):
-        try:
-            resp = requests.get(
-                src, headers={"Referer": "https://tieba.baidu.com/",
-                              "User-Agent": UA}, timeout=15)
-            resp.raise_for_status()
-            with open(cache, "wb") as f:
-                f.write(resp.content)
-        except Exception as e:  # noqa: BLE001
-            abort(502, f"图片获取失败: {e}")
-    return send_from_directory(IMG_CACHE, os.path.basename(cache))
+    for ext in IMG_EXTS:
+        if os.path.exists(os.path.join(IMG_CACHE, key + ext)):
+            return send_image(key + ext)
+    try:
+        data = fetch_image(src)
+    except (requests.RequestException, ValueError) as e:
+        abort(502, f"图片获取失败: {e}")
+    ext = image_ext(data)
+    if ext is None:
+        abort(502, "图片获取失败: 返回的不是图片")
+    # 先写临时文件再改名，避免并发请求读到写了一半的图片
+    fd, tmp = tempfile.mkstemp(dir=IMG_CACHE, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(IMG_CACHE, key + ext))
+    except OSError:
+        os.unlink(tmp)
+        raise
+    return send_image(key + ext)
+
+
+def csv_safe(value):
+    """以 = + - @ 等开头的文本会被 Excel 当成公式执行，前面加单引号使其按文本显示。"""
+    text = str(value or "")
+    return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
 
 
 @app.route("/export")
@@ -137,9 +211,9 @@ def export_csv():
                      "收藏", "图片数", "内容摘要"])
     for r in enrich(rows, snippet_len=500, with_content=True):
         writer.writerow([
-            r["title"], r["url"], r["author"] or "", r["time_str"],
+            csv_safe(r["title"]), r["url"], csv_safe(r["author"]), r["time_str"],
             r["singer_type"], r["region"], "是" if r["fav"] else "",
-            r["img_count"], (r.get("content") or "")[:500],
+            r["img_count"], csv_safe((r.get("content") or "")[:500]),
         ])
     return Response(
         buf.getvalue(), mimetype="text/csv; charset=utf-8",

@@ -18,7 +18,8 @@ DICT_PATH = os.path.join(BASE_DIR, "singers.json")
 
 # 关键词正则（按顺序匹配，先组合后男女，避免 "男团/女团" 被误判为个人）
 GENDER_KEYWORDS = [
-    ("组合", r"组合|团体|乐队|男团|女团|二人组|三人组|团体组|band|group|duo|trio|unit|project|team"),
+    ("组合", r"组合|团体|乐队|男团|女团|二人组|三人组|团体组|"
+             r"(?<![a-z])(?:band|group|duo|trio|unit|project|team)(?![a-z])"),
     ("男歌手", r"男歌手|男歌姬|男声|小哥哥|男神|男solo|男singer"),
     ("女歌手", r"女歌手|女歌姬|女声|小姐姐|女神|女solo|女singer|歌姬"),
 ]
@@ -73,6 +74,19 @@ def _match_keyword(title: str, rules) -> Optional[str]:
     return None
 
 
+def _name_in_title(name: str, title: str) -> bool:
+    """歌手名是否出现在标题里（两者都已转小写）。
+
+    英文名要求前后不是字母数字，避免 Premium 命中 IU、Shadow 命中 Ado。
+    不能用 \\b：Python 把汉字也算作单词字符，"IU新专辑" 会漏掉。
+    """
+    if name not in title:
+        return False
+    if not name.isascii():
+        return True
+    return re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", title) is not None
+
+
 def classify(title: str) -> dict:
     """对单个标题分类，返回 {singer_type, region, matched}"""
     title = (title or "").strip()
@@ -82,7 +96,7 @@ def classify(title: str) -> dict:
     lower = title.lower()
     best = None
     for name, attrs in load_dict().items():
-        if name in title or name.lower() in lower:
+        if _name_in_title(name.lower(), lower):
             if best is None or len(name) > len(best):
                 best = name
     if best:

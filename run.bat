@@ -11,7 +11,7 @@ echo.
 :: ---------- 环境检查 ----------
 where python >nul 2>nul
 if errorlevel 1 (
-    echo  [错误] 未找到 Python。请先安装 Python 3.9+ 并勾选 "Add Python to PATH"
+    echo  [错误] 未找到 Python。请先安装 Python 3.11+ 并勾选 "Add Python to PATH"
     echo  下载地址: https://www.python.org/downloads/
     pause
     exit /b 1
@@ -19,6 +19,12 @@ if errorlevel 1 (
 
 python -c "import aiotieba, flask, requests" >nul 2>nul
 if errorlevel 1 (
+    python -c "import sys; sys.exit(sys.version_info < (3, 11))"
+    if errorlevel 1 (
+        echo  [错误] Python 版本过低，依赖需要 Python 3.11 或更高版本
+        pause
+        exit /b 1
+    )
     echo  [提示] 首次运行，正在安装依赖，请稍候（约 1-2 分钟）...
     python -m pip install -r requirements.txt
     python -c "import aiotieba, flask, requests" >nul 2>nul

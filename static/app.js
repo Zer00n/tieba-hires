@@ -234,12 +234,15 @@ async function markRead(tid) {
 
 /* ---------- 详情抽屉 ---------- */
 const drawer = $("#drawer"), overlay = $("#overlay"), drawerBody = $("#drawerBody");
+let closeTimer;
 function closeDrawer() {
   drawer.classList.remove("show");
   overlay.classList.remove("show");
-  setTimeout(() => { drawer.hidden = true; overlay.hidden = true; }, 380);
+  clearTimeout(closeTimer);
+  closeTimer = setTimeout(() => { drawer.hidden = true; overlay.hidden = true; }, 380);
 }
 async function openDrawer(tid) {
+  clearTimeout(closeTimer); // 上一张还在收起时又打开，取消它的隐藏动作
   markRead(tid);            // 打开详情即视为已读
   overlay.hidden = false; drawer.hidden = false;
   requestAnimationFrame(() => {
@@ -267,11 +270,16 @@ async function openDrawer(tid) {
         <button class="secondary${r.fav ? " faved" : ""}" id="drawerFav">
           ${r.fav ? "★ 已收藏" : "☆ 收藏"}</button>
       </div>`;
-    $("#drawerFav").addEventListener("click", async (ev) => {
-      const d = await (await fetch(`/api/fav/${tid}`, { method: "POST" })).json();
-      ev.currentTarget.classList.toggle("faved", d.fav);
-      ev.currentTarget.textContent = d.fav ? "★ 已收藏" : "☆ 收藏";
-      loadStats();
+    const favBtn = $("#drawerFav");  // 先存引用：await 之后 ev.currentTarget 会变成 null
+    favBtn.addEventListener("click", async () => {
+      try {
+        const d = await (await fetch(`/api/fav/${tid}`, { method: "POST" })).json();
+        favBtn.classList.toggle("faved", d.fav);
+        favBtn.textContent = d.fav ? "★ 已收藏" : "☆ 收藏";
+        const star = grid.querySelector(`.fav-star[data-fav="${tid}"]`);
+        if (star) star.classList.toggle("on", d.fav);
+        loadStats();
+      } catch (err) { console.error("fav", err); }
     });
   } catch (e) {
     drawerBody.innerHTML = `<div class="content">加载失败：${esc(e.message)}</div>`;

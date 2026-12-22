@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """查询层：搜索、筛选、分页与统计。只依赖标准库 + db.py，可独立测试。"""
 import json
-import sqlite3
 import time
 from datetime import datetime
 
@@ -45,44 +44,25 @@ def build_filters(args):
     return where, params
 
 
-def fts_query(q: str) -> str:
-    """把用户输入转成安全的 FTS5 查询：按空格分词，每词加引号做 AND。"""
-    tokens = [t.replace('"', "") for t in q.split() if t.strip()]
-    return " ".join(f'"{t}"' for t in tokens)
+def add_keywords(q: str, where: list, params: list) -> None:
+    """按空格拆词，每个词都要出现在标题或正文里（AND）。
+
+    用 LIKE 而不是 FTS5：FTS5 默认分词器把连写的中文当成一个词，搜不到其中的歌手名；
+    trigram 分词器又查不了两个字的词（王菲、张杰）。这个数据量下全表扫描只要几毫秒。
+    """
+    for word in q.split():
+        for ch in "\\%_":  # 转义 LIKE 通配符，反斜杠必须最先处理
+            word = word.replace(ch, "\\" + ch)
+        where.append("(p.title LIKE ? ESCAPE '\\' OR p.content LIKE ? ESCAPE '\\')")
+        params += [f"%{word}%"] * 2
 
 
 def run_search(args, limit=None, offset=0):
-    """返回 (rows, total)。q 非空时用 FTS5 全文检索，语法异常时回退 LIKE。"""
-    db = get_db()
-    q = (args.get("q") or "").strip()
+    """返回 (rows, total)。"""
     where, params = build_filters(args)
-    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-
-    if q:
-        match = fts_query(q)
-        base_fts = (
-            "FROM posts_fts f JOIN posts p ON p.tid = f.rowid "
-            "WHERE posts_fts MATCH ? "
-            + ("AND " + " AND ".join(where) if where else "")
-        )
-        try:
-            total = db.execute(
-                f"SELECT COUNT(*) {base_fts}", [match] + params
-            ).fetchone()[0]
-            rows = db.execute(
-                f"SELECT p.* {base_fts} ORDER BY p.post_time DESC LIMIT ? OFFSET ?",
-                [match] + params + [limit or PER_PAGE, offset],
-            ).fetchall()
-            db.close()
-            return rows, total
-        except sqlite3.OperationalError:
-            pass  # FTS 语法异常时回退 LIKE
-
-    base = f"FROM posts p {where_sql}"
-    if q:
-        base += (" AND " if where else " WHERE ") + \
-            "(p.title LIKE ? OR p.content LIKE ?)"
-        params = params + [f"%{q}%", f"%{q}%"]
+    add_keywords(args.get("q") or "", where, params)
+    base = "FROM posts p" + (" WHERE " + " AND ".join(where) if where else "")
+    db = get_db()
     total = db.execute(f"SELECT COUNT(*) {base}", params).fetchone()[0]
     rows = db.execute(
         f"SELECT p.* {base} ORDER BY p.post_time DESC LIMIT ? OFFSET ?",
